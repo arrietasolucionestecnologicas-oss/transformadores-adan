@@ -1,0 +1,1190 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="robots" content="noindex, nofollow">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Transformadores eléctricos · Adán Hernández</title>
+<meta name="theme-color" content="#112940">
+<meta name="description" content="Pruebas, informes y ofertas — Servicio y reconstrucción de transformadores eléctricos">
+<link rel="icon" type="image/png" sizes="32x32" href="assets/favicon-32.png">
+<link rel="icon" type="image/png" sizes="16x16" href="assets/favicon-16.png">
+<link rel="apple-touch-icon" sizes="180x180" href="assets/apple-touch-icon.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+Display:wght@700&family=Open+Sans:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="styles.css?v=202612141434">
+<link rel="stylesheet" href="adam.css?v=202612141434">
+</head>
+<body>
+
+<div class="fullscreen-shell" id="screen-login">
+  <div class="auth-card">
+    <div class="login-brand">
+      <img class="login-emblem" src="assets/logo.png" alt="" width="84" height="84">
+      <h1>Transformadores eléctricos</h1>
+      <p class="login-firma">Adán Hernández</p>
+      <p class="login-lema">Servicio y reconstrucción de transformadores eléctricos</p>
+    </div>
+
+    <form class="auth-form" id="loginForm">
+      <div class="field">
+        <label>Usuario</label>
+        <input class="mono" id="loginUsuario" placeholder="usuario" required autocomplete="username">
+      </div>
+      <div class="field">
+        <label>Contraseña</label>
+        <input type="password" id="loginPassword" required autocomplete="current-password">
+      </div>
+      <button class="btn primary" type="submit" id="loginSubmitBtn" style="width:100%; padding:11px; margin-top:4px;">Iniciar sesión</button>
+      <div class="status-line error" id="loginError" hidden></div>
+    </form>
+
+    <p style="text-align:center; color:var(--text-muted); font-size:11.5px; margin:10px 0 0;">¿No tienes usuario todavía? Pídele a tu Administrador que te lo cree.</p>
+
+    <p class="auth-foot">
+      Transformadores eléctricos &middot; Adán Hernández
+    </p>
+  </div>
+</div>
+
+<div class="fullscreen-shell" id="screen-change-password" hidden>
+  <div class="auth-card">
+    <h1 style="font-size:17px; text-align:center;">Debes cambiar tu contraseña</h1>
+    <p style="text-align:center; color:var(--text-muted); font-size:12.5px; margin:6px 0 0;">Tu cuenta tiene una contraseña temporal. Define una nueva antes de continuar.</p>
+
+    <form class="auth-form" id="changePasswordForm">
+      <div class="field">
+        <label>Nueva contraseña</label>
+        <input type="password" id="newPassword" required minlength="8" autocomplete="new-password">
+        <div class="field-note">Mínimo 8 caracteres.</div>
+      </div>
+      <div class="field">
+        <label>Confirmar nueva contraseña</label>
+        <input type="password" id="confirmPassword" required minlength="8" autocomplete="new-password">
+      </div>
+      <button class="btn primary" type="submit" id="changePasswordBtn" style="width:100%; padding:11px; margin-top:4px;">Guardar y continuar</button>
+      <div class="status-line error" id="changePasswordError" hidden></div>
+    </form>
+  </div>
+</div>
+
+<div class="fullscreen-shell" id="screen-suspended" hidden>
+  <div class="auth-card suspended-card">
+    <div class="suspended-icon">
+      <svg width="24" height="24" viewBox="0 0 24 24" fill="none"><rect x="5" y="10.5" width="14" height="10" rx="2" stroke="currentColor" stroke-width="1.8"/><path d="M8 10.5V7.5a4 4 0 0 1 8 0v3" stroke="currentColor" stroke-width="1.8"/><circle cx="12" cy="15" r="1.4" fill="currentColor"/></svg>
+    </div>
+    <h1>Servicio suspendido</h1>
+    <p>El servicio de esta aplicación está temporalmente suspendida por falta de pago.</p>
+    <div class="suspended-meta">
+      <span class="k">Respuesta del backend</span>
+      <span class="v mono">status: 402</span>
+    </div>
+    <p class="suspended-hint">Comunícate con tu proveedor de servicio para regularizar el acceso a la plataforma.</p>
+    <button class="btn primary" style="width:100%;">Regularizar pago</button>
+    <button class="btn" style="width:100%; margin-top:8px;" onclick="showView('login')">Volver al inicio de sesión</button>
+  </div>
+</div>
+
+<div class="app" id="app-shell" style="display:none;">
+  <aside class="sidebar" id="sidebar">
+    <div class="brand">
+      <img class="brand-icon" src="assets/logo.png" alt="">
+      <div class="brand-fallback">
+        <div class="brand-word">Transformadores eléctricos</div>
+        <div class="brand-sub">Adán Hernández</div>
+      </div>
+    </div>
+
+    <nav class="mainnav" id="mainnav">
+      <div class="nav-item" data-view="home"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 11l8-7 8 7v8a1 1 0 0 1-1 1h-4v-6h-6v6H5a1 1 0 0 1-1-1z"/></svg>Inicio</div>
+      <div class="nav-label">Trabajo</div>
+      <div class="nav-item" data-view="pruebas"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l2-5 4 10 2-5h6"/></svg>Pruebas</div>
+      <div class="nav-item" data-view="informes" id="navItemInformes"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7 3h7l4 4v13a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1z"/><path d="M14 3v4h4M9 12h6M9 16h6"/></svg>Informes</div>
+      <!-- Ofertas: insertado por adam.js solo para Supervisor/Administrador (no existe en el DOM para Técnico) -->
+      <div class="nav-label">Base</div>
+      <div class="nav-item" data-view="sites"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 21V4h9v17M14 9h5v12M3 21h18M8 8h3M8 12h3M8 16h3"/></svg>Clientes</div>
+      <div class="nav-item" data-view="dashboard"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2L4 14h7l-1 8 9-12h-7z"/></svg>Equipos</div>
+      <div class="nav-item" data-view="detail"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="3" width="14" height="18" rx="2"/><path d="M9 8h6M9 12h6M9 16h4"/></svg>Expediente del equipo</div>
+      <div class="nav-label">Gestión</div>
+      <div class="nav-item" data-view="calibrations"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>Calibraciones</div>
+      <div class="nav-item" data-view="documents" id="navItemDocuments"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>Documentos</div>
+      <div class="nav-label" id="navLabelPreview">Cuenta</div>
+      <div class="nav-item" data-view="login"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 4H6a1 1 0 0 0-1 1v14a1 1 0 0 0 1 1h3M15 16l4-4-4-4M19 12H9"/></svg>Cerrar sesión</div>
+    </nav>
+
+    <div class="sidebar-foot">
+      <div>
+        <div class="who-name" id="sidebarUserName">&mdash;</div>
+        <div class="who-role" id="sidebarRole">&mdash;</div>
+      </div>
+    </div>
+  </aside>
+
+  <header class="app-header" id="appHeader">
+    <img class="app-header-emblem" src="assets/logo.png" alt="" width="40" height="40">
+    <div class="app-header-text"><div class="app-header-title">Transformadores eléctricos</div><div class="app-header-sub">Servicio y reconstrucción</div></div>
+    <button type="button" class="app-header-menu" id="bottomNavMoreBtn" aria-label="Menú"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+  </header>
+
+  <main>
+    <!-- ============ CLIENTES / PROYECTOS ============ -->
+    <section id="view-sites">
+      <div class="topbar">
+        <div>
+          <h1>Clientes y Proyectos</h1>
+          <p>Selecciona o crea el cliente/proyecto antes de continuar a los equipos</p>
+        </div>
+        <div class="tenant-chip" id="sitesTenantChip">&mdash;</div>
+      </div>
+
+      <div class="view">
+        <div class="panel">
+          <div class="panel-head"><h2>Nuevo Cliente / Proyecto</h2></div>
+          <form id="createSiteForm" class="form-field-block" style="align-items:flex-end;">
+            <div class="field" style="flex:1; min-width:180px;">
+              <label>Cliente</label>
+              <input class="mono" id="newSiteClient" placeholder="Nombre del cliente" required>
+            </div>
+            <div class="field" style="flex:1; min-width:180px;">
+              <label>Proyecto / Subestación</label>
+              <input class="mono" id="newSiteProject" placeholder="Sede, planta o proyecto" required>
+            </div>
+            <div class="field" style="flex:1; min-width:180px;">
+              <label>Dirección (opcional)</label>
+              <input id="newSiteAddress">
+            </div>
+            <div class="field" style="min-width:170px;">
+              <label>NIT (opcional)</label>
+              <input class="mono" id="newSiteNit" placeholder="Con o sin dígito de verificación" oninput="updateNitPreview_(this, 'newSiteNitHint')">
+              <div class="field-note" id="newSiteNitHint"></div>
+            </div>
+            <div class="field" style="min-width:150px;">
+              <label>Ciudad (opcional)</label>
+              <input id="newSiteCiudad" placeholder="Ciudad">
+            </div>
+            <button class="btn primary" type="submit" id="createSiteBtn">Crear</button>
+          </form>
+          <div class="status-line" id="createSiteStatus" hidden style="padding:0 18px 14px;"></div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <h2>Clientes / Proyectos existentes</h2>
+            <span class="hint">Selecciona uno para ver sus equipos</span>
+          </div>
+          <div style="overflow-x: auto;">
+            <table>
+              <thead><tr><th>Cliente</th><th>Proyecto</th><th>Ciudad</th><th>NIT</th><th>Dirección</th><th></th></tr></thead>
+              <tbody id="sitesRows"><tr><td colspan="6" class="empty-note">Cargando&hellip;</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Modal de edición de Cliente/Proyecto -->
+    <div class="modal-backdrop" id="editSiteModalBackdrop"></div>
+    <div class="modal" id="editSiteModal" role="dialog" aria-modal="true" aria-labelledby="editSiteModalTitle">
+      <div class="modal-head">
+        <h3 id="editSiteModalTitle">Editar Cliente / Proyecto</h3>
+        <button type="button" class="modal-close" onclick="closeEditSiteModal_()" aria-label="Cerrar">&times;</button>
+      </div>
+      <form class="modal-body" id="editSiteForm">
+        <div class="field"><label>Cliente</label><input class="mono" id="editSiteClient" required></div>
+        <div class="field"><label>Proyecto / Subestación</label><input class="mono" id="editSiteProject" required></div>
+        <div class="field"><label>Dirección (opcional)</label><input id="editSiteAddress"></div>
+        <div class="field">
+          <label>NIT (opcional)</label>
+          <input class="mono" id="editSiteNit" oninput="updateNitPreview_(this, 'editSiteNitHint')">
+          <div class="field-note" id="editSiteNitHint"></div>
+        </div>
+        <div class="field"><label>Ciudad (opcional)</label><input id="editSiteCiudad"></div>
+        <button class="btn primary" type="submit" style="width:100%;">Guardar cambios</button>
+        <span class="status-line" id="editSiteStatus" hidden></span>
+      </form>
+    </div>
+
+    <!-- Modal de edición de Equipo (características de placa) -->
+    <div class="modal-backdrop" id="editTransformerModalBackdrop"></div>
+    <div class="modal" id="editTransformerModal" role="dialog" aria-modal="true" aria-labelledby="editTransformerModalTitle">
+      <div class="modal-head">
+        <h3 id="editTransformerModalTitle">Editar equipo</h3>
+        <button type="button" class="modal-close" onclick="closeEditTransformerModal_()" aria-label="Cerrar">&times;</button>
+      </div>
+      <form class="modal-body" id="editTransformerForm">
+        <div class="field">
+          <label>Estado del equipo</label>
+          <select id="editTrfEstadoEquipo">
+            <option value="Activo">Activo</option>
+            <option value="Fuera de servicio">Fuera de servicio</option>
+            <option value="Dado de baja">Dado de baja</option>
+          </select>
+        </div>
+        <div class="field"><label>N&uacute;mero de serie</label><input class="mono" id="editTrfSerial" required></div>
+        <div class="field">
+          <label>Fases</label>
+          <select id="editTrfPhaseType">
+            <option value="TRIFASICO">Trif&aacute;sico</option>
+            <option value="MONOFASICO">Monof&aacute;sico</option>
+          </select>
+        </div>
+        <div class="field"><label>Fabricante</label><input id="editTrfManufacturer"></div>
+        <div class="field"><label>Grupo de conexi&oacute;n</label><input class="mono" id="editTrfVectorGroup"></div>
+        <div class="field"><label>Potencia nominal (kVA)</label><input class="mono" id="editTrfPower" type="text" inputmode="decimal" pattern="[0-9]*[.,]?[0-9]*"></div>
+        <div class="field"><label>Tensi&oacute;n primaria (V)</label><input class="mono" id="editTrfHv" type="text" inputmode="decimal" pattern="[0-9]*[.,]?[0-9]*"></div>
+        <div class="field"><label>Tensi&oacute;n secundaria (V)</label><input class="mono" id="editTrfLv" type="text" inputmode="decimal" pattern="[0-9]*[.,]?[0-9]*"></div>
+        <div class="field">
+          <label>Tipo de refrigeraci&oacute;n</label>
+          <select id="editTrfCooling">
+            <option value="">&mdash; sin dato &mdash;</option>
+            <option value="ONAN">ONAN</option>
+            <option value="ONAF">ONAF</option>
+          </select>
+        </div>
+        <div class="field"><label>Impedancia (%)</label><input class="mono" id="editTrfImpedance" type="text" inputmode="decimal" pattern="[0-9]*[.,]?[0-9]*"></div>
+        <div class="field"><label>Volumen de aceite (L)</label><input class="mono" id="editTrfOilVolume" type="text" inputmode="decimal" pattern="[0-9]*[.,]?[0-9]*"></div>
+        <div class="field"><label>Tipo de aislamiento</label><input id="editTrfInsulation"></div>
+        <div class="field">
+          <label>Material devanado AT</label>
+          <select id="editTrfMaterialAt">
+            <option value="">&mdash; sin dato &mdash;</option>
+            <option value="Aluminio">Aluminio</option>
+            <option value="Cobre">Cobre</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>Material devanado BT</label>
+          <select id="editTrfMaterialBt">
+            <option value="">&mdash; sin dato &mdash;</option>
+            <option value="Aluminio">Aluminio</option>
+            <option value="Cobre">Cobre</option>
+          </select>
+        </div>
+        <div class="field"><label>A&ntilde;o de fabricaci&oacute;n</label><input class="mono" id="editTrfYear" type="text" inputmode="numeric" pattern="[0-9]*"></div>
+        <div class="field">
+          <label>Foto de la placa</label>
+          <input id="editTrfPlatePhoto" type="file" accept="image/*" capture="environment">
+          <div class="field-note" id="editTrfPlatePhotoNote"></div>
+        </div>
+        <div class="field">
+          <label>N&uacute;mero de posiciones del cambiador de tomas</label>
+          <input class="mono" id="editTrfTapPositions" type="text" inputmode="numeric" pattern="[0-9]*" placeholder="5 (por defecto)">
+          <div class="field-note">Vacío = se mantiene el valor actual del equipo (5 por defecto). Cambiarlo aquí regenera las posiciones de TAP; si el equipo tiene una matriz personalizada, revísala después.</div>
+        </div>
+        <div class="field">
+          <label>Posici&oacute;n del TAP nominal</label>
+          <input class="mono" id="editTrfPosTapNominal" type="text" inputmode="numeric" pattern="[0-9]*" placeholder="posición central (por defecto)">
+          <div class="field-note">De fábrica — se usa como referencia para calcular la relación teórica y para el Informe de Historial. Vacío = se asume la posición central. No cambia aunque el conmutador se mueva en campo.</div>
+        </div>
+        <div class="field">
+          <label>Posici&oacute;n actual del conmutador</label>
+          <input class="mono" id="editTrfPosActualTap" type="text" inputmode="numeric" pattern="[0-9]*" placeholder="igual al nominal (por defecto)">
+          <div class="field-note">Dónde está el conmutador HOY en el equipo real (puede ser distinta de la nominal, por regulación de voltaje). Las pruebas de TTR y Resistencia de Devanados sugieren empezar aquí, porque es la posición que realmente está en servicio.</div>
+        </div>
+        <div class="field">
+          <label>Pruebas el&eacute;ctricas ofertadas para este trabajo</label>
+          <div class="checkbox-row"><label><input type="checkbox" id="editTrfTtrOfertado"> TTR</label></div>
+          <div class="checkbox-row"><label><input type="checkbox" id="editTrfDevanadosOfertado"> Resistencia de Devanados</label></div>
+          <div class="checkbox-row"><label><input type="checkbox" id="editTrfAislamientoOfertado"> Resistencia de Aislamiento</label></div>
+          <div class="field-note">Marca solo las que se ofertaron para este equipo — "Certificar Pruebas Eléctricas" solo estará disponible cuando todas las marcadas aquí estén certificadas.</div>
+        </div>
+        <button class="btn primary" type="submit" style="width:100%;">Guardar cambios</button>
+        <span class="status-line" id="editTransformerStatus" hidden></span>
+      </form>
+    </div>
+
+    <!-- Modal de regeneración del informe eléctrico (P1): acción explícita con motivo obligatorio -->
+    <div class="modal-backdrop" id="regenerateReportModalBackdrop"></div>
+    <div class="modal" id="regenerateReportModal" role="dialog" aria-modal="true" aria-labelledby="regenerateReportModalTitle">
+      <div class="modal-head">
+        <h3 id="regenerateReportModalTitle">Regenerar informe el&eacute;ctrico</h3>
+        <button type="button" class="modal-close" onclick="closeRegenerateReportModal_()" aria-label="Cerrar">&times;</button>
+      </div>
+      <form class="modal-body" id="regenerateReportForm">
+        <div class="field-note" id="regenerateReportInfo"></div>
+        <div class="field">
+          <label>Motivo de la regeneraci&oacute;n (obligatorio)</label>
+          <input id="regenerateReason" maxlength="200" autocomplete="off" placeholder="Ej.: correcci&oacute;n de datos de placa">
+        </div>
+        <button class="btn primary" type="submit" id="regenerateReportSubmit" style="width:100%;">Regenerar informe</button>
+        <span class="status-line" id="regenerateReportStatus" hidden></span>
+      </form>
+    </div>
+
+    <!-- ============ EQUIPOS (scoped al sitio activo) ============ -->
+    <section id="view-dashboard" hidden>
+      <div class="topbar">
+        <div>
+          <h1>Equipos</h1>
+          <p id="dashboardSiteSubtitle">Transformadores del cliente/proyecto activo</p>
+        </div>
+        <div class="tenant-chip">Sesión activa &middot; <span id="dashboardTenantLabel">&mdash;</span></div>
+      </div>
+
+      <div class="view">
+        <span class="back-link" onclick="showView('sites')">&larr; Cambiar cliente/proyecto</span>
+
+        <div class="stat-row">
+          <div class="stat-card">
+            <div class="label">Transformadores registrados</div>
+            <div class="value num" id="statTransformerCount">&mdash;</div>
+            <div class="delta">Para este cliente/proyecto</div>
+          </div>
+          <div class="stat-card">
+            <div class="label">Diseño especial</div>
+            <div class="value num" id="statSpecialCount">&mdash;</div>
+            <div class="delta">Con matriz de TAPs personalizada</div>
+          </div>
+          <div class="stat-card">
+            <div class="label">Estado del cliente</div>
+            <div class="value" style="font-size:20px;">Activo</div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head"><h2>Nuevo equipo</h2></div>
+          <form id="createTransformerForm">
+            <div class="form-field-block">
+              <div class="field" style="flex:1; min-width:150px;">
+                <label>N&uacute;mero de serie</label>
+                <input class="mono" id="newTrfSerial" placeholder="Como aparece en la placa" required>
+              </div>
+              <div class="field" style="min-width:130px;">
+                <label>Fases</label>
+                <select id="newTrfPhaseType">
+                  <option value="TRIFASICO">Trif&aacute;sico</option>
+                  <option value="MONOFASICO">Monof&aacute;sico</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="form-field-block" style="border-bottom:none; padding-bottom:0;">
+              <span class="nav-label" style="padding:0; color:var(--text-faint);">Características de placa (opcional)</span>
+            </div>
+            <div class="form-field-block">
+              <div class="field" style="min-width:130px;">
+                <label>Fabricante</label>
+                <input id="newTrfManufacturer">
+              </div>
+              <div class="field" style="min-width:120px;">
+                <label>Grupo de conexi&oacute;n</label>
+                <input class="mono" id="newTrfVectorGroup" placeholder="Dyn11">
+              </div>
+              <div class="field" style="min-width:140px;">
+                <label>Potencia nominal (kVA)</label>
+                <input class="mono" id="newTrfPower" type="text" inputmode="decimal" pattern="[0-9]*[.,]?[0-9]*" placeholder="112.5">
+              </div>
+              <div class="field" style="min-width:140px;">
+                <label>Tensi&oacute;n primaria (V)</label>
+                <input class="mono" id="newTrfHv" type="text" inputmode="decimal" pattern="[0-9]*[.,]?[0-9]*">
+              </div>
+              <div class="field" style="min-width:140px;">
+                <label>Tensi&oacute;n secundaria (V)</label>
+                <input class="mono" id="newTrfLv" type="text" inputmode="decimal" pattern="[0-9]*[.,]?[0-9]*">
+              </div>
+              <div class="field" style="min-width:150px;">
+                <label>Tipo de refrigeraci&oacute;n</label>
+                <select id="newTrfCooling">
+                  <option value="">&mdash; sin dato &mdash;</option>
+                  <option value="ONAN">ONAN</option>
+                  <option value="ONAF">ONAF</option>
+                </select>
+              </div>
+              <div class="field" style="min-width:120px;">
+                <label>Impedancia (%)</label>
+                <input class="mono" id="newTrfImpedance" type="text" inputmode="decimal" pattern="[0-9]*[.,]?[0-9]*" placeholder="4.5">
+              </div>
+              <div class="field" style="min-width:150px;">
+                <label>Volumen de aceite (L)</label>
+                <input class="mono" id="newTrfOilVolume" type="text" inputmode="decimal" pattern="[0-9]*[.,]?[0-9]*" placeholder="120">
+              </div>
+              <div class="field" style="min-width:150px;">
+                <label>Tipo de aislamiento</label>
+                <input id="newTrfInsulation" placeholder="Papel/aceite">
+              </div>
+              <div class="field" style="min-width:150px;">
+                <label>Material devanado AT</label>
+                <select id="newTrfMaterialAt">
+                  <option value="">&mdash; sin dato &mdash;</option>
+                  <option value="Aluminio">Aluminio</option>
+                  <option value="Cobre">Cobre</option>
+                </select>
+              </div>
+              <div class="field" style="min-width:150px;">
+                <label>Material devanado BT</label>
+                <select id="newTrfMaterialBt">
+                  <option value="">&mdash; sin dato &mdash;</option>
+                  <option value="Aluminio">Aluminio</option>
+                  <option value="Cobre">Cobre</option>
+                </select>
+              </div>
+              <div class="field" style="min-width:110px;">
+                <label>A&ntilde;o de fabricaci&oacute;n</label>
+                <input class="mono" id="newTrfYear" type="text" inputmode="numeric" pattern="[0-9]*" placeholder="2019">
+              </div>
+              <div class="field" style="min-width:170px;">
+                <label>N&uacute;mero de posiciones del cambiador de tomas</label>
+                <input class="mono" id="newTrfTapPositions" type="text" inputmode="numeric" pattern="[0-9]*" placeholder="5 (por defecto)">
+              </div>
+              <div class="field" style="min-width:170px;">
+                <label>Posici&oacute;n del TAP nominal</label>
+                <input class="mono" id="newTrfPosTapNominal" type="text" inputmode="numeric" pattern="[0-9]*" placeholder="posición central (por defecto)">
+              </div>
+              <div class="field" style="min-width:170px;">
+                <label>Posici&oacute;n actual del conmutador</label>
+                <input class="mono" id="newTrfPosActualTap" type="text" inputmode="numeric" pattern="[0-9]*" placeholder="igual al nominal (por defecto)">
+              </div>
+              <div class="field" style="min-width:170px;">
+                <label>Foto de la placa</label>
+                <input id="newTrfPlatePhoto" type="file" accept="image/*" capture="environment">
+              </div>
+            </div>
+            <div class="form-field-block" style="border-bottom:none; padding-bottom:0;">
+              <span class="nav-label" style="padding:0; color:var(--text-faint);">Pruebas eléctricas ofertadas para este trabajo</span>
+            </div>
+            <div class="form-field-block">
+              <div class="field checkbox-row"><label><input type="checkbox" id="newTrfTtrOfertado"> TTR</label></div>
+              <div class="field checkbox-row"><label><input type="checkbox" id="newTrfDevanadosOfertado"> Resistencia de Devanados</label></div>
+              <div class="field checkbox-row"><label><input type="checkbox" id="newTrfAislamientoOfertado"> Resistencia de Aislamiento</label></div>
+            </div>
+            <div class="field-note" style="padding:0 18px 8px;">Marca solo las pruebas que se ofertaron para este equipo — igual que en Aceite, se puede ajustar después desde "Editar equipo". "Certificar Pruebas Eléctricas" solo quedará disponible cuando todas las marcadas aquí estén certificadas.</div>
+            <div class="submit-row">
+              <button class="btn primary" type="submit" id="createTransformerBtn">Crear equipo</button>
+            </div>
+          </form>
+          <div class="field-note" style="padding:0 18px 8px;">Se crea con un <code>tap_config</code> por defecto (5 TAPs, ±2.5&nbsp;%) &mdash; edítalo desde el detalle del equipo si es distinto. Todas las características de placa son opcionales y se pueden completar después desde "Editar equipo".</div>
+          <div class="status-line" id="createTransformerStatus" hidden style="padding:0 18px 14px;"></div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <h2>Transformadores</h2>
+            <span class="hint">Clic en una fila para ver el detalle y registrar una prueba</span>
+          </div>
+          <div style="overflow-x: auto;">
+            <table>
+              <thead>
+                <tr><th>Serie</th><th>Fabricante</th><th>Fases / Grupo</th><th>Actualizado</th><th>Estado</th></tr>
+              </thead>
+              <tbody id="dashboardRows">
+                <tr><td colspan="5" class="empty-note">Cargando&hellip;</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============ DETAIL ============ -->
+    <section id="view-detail" hidden>
+      <div class="topbar">
+        <div>
+          <h1 id="detailTopTitle">&mdash;</h1>
+          <p>Expediente del equipo: placa, pruebas e informe</p>
+        </div>
+        <div class="tenant-chip" id="detailStatusChip">&mdash;</div>
+      </div>
+
+      <div class="view">
+        <span class="back-link" onclick="showView('dashboard')">&larr; Equipos</span>
+
+        <div class="detail-head">
+          <div>
+            <h1 id="detailTitle">&mdash;</h1>
+            <div class="meta" id="detailMeta">&mdash;</div>
+            <div class="badges" id="detailBadges"></div>
+          </div>
+          <div class="actions">
+            <button class="btn" onclick="openEditTransformerModal_()">Editar equipo</button>
+            <button class="btn adam-oculto" onclick="showView('oil-form')">Aceite dieléctrico</button>
+            <button class="btn adam-oculto" onclick="showView('winding-form')">Resistencia de devanados</button>
+            <button class="btn adam-oculto" onclick="showView('insulation-form')">Resistencia de aislamiento</button>
+            <button class="btn adam-oculto" onclick="showView('ttr-form')">Registrar lectura TTR</button>
+            <button class="btn success adam-oculto" id="certifyElectricalBtn" onclick="handleCertifyElectricalReport_()" hidden>Generar PDF del informe</button>
+            <button class="btn" id="regenerateElectricalBtn" onclick="openRegenerateReportModal_()" hidden>Regenerar informe eléctrico</button>
+            <button class="btn adam-oculto" id="generateHistoryReportBtn" onclick="handleGenerateYearlyHistoryReport_()">Generar informe de historial</button>
+          </div>
+        </div>
+        <div class="status-line" id="certifyElectricalStatus" hidden style="margin:-8px 0 14px;"></div>
+
+        <div id="reportReviewPanel"></div>
+
+        <div class="panel">
+          <div class="spec-grid" id="detailSpecGrid"></div>
+        </div>
+
+        <div class="special-banner" id="detailSpecialBanner" hidden>
+          <span>&#9888;&#65039;</span>
+          <span><strong>Equipo de diseño especial:</strong> el valor teórico de cada TAP/fase se toma de <code>custom_tap_ratio_matrix</code>, no de una fórmula de grupo vectorial.</span>
+        </div>
+
+        <div class="panel adam-oculto" id="yearlyBehaviorPanel">
+          <div class="panel-head"><h2>Comportamiento anual del equipo</h2><span class="hint">Solo pruebas certificadas</span></div>
+          <p class="field-note" style="padding:0 18px 12px;">Muestra, año por año, cómo va cambiando el equipo según sus pruebas de Aislamiento y Aceite dieléctrico ya certificadas — útil para ver una tendencia (por ejemplo, si la rigidez del aceite va bajando o la resistencia de aislamiento va empeorando con el tiempo).</p>
+          <div id="yearlyBehaviorBody" style="padding: 0 18px 18px;"></div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head"><h2>Historial de pruebas</h2></div>
+          <p class="field-note" style="padding:0 18px 12px;">Toda prueba que envíes queda primero como <strong>Borrador</strong>, esperando revisión. Un Supervisor o Administrador debe certificarla para que quede definitiva y se genere su informe — mientras siga en Borrador, la puedes editar o un Supervisor/Administrador puede rechazarla.</p>
+          <div style="overflow-x: auto;">
+            <table>
+              <thead><tr><th>Fecha</th><th>Tipo</th><th>Instrumento</th><th>Registrado por</th><th>Veredicto</th><th>Certificación</th><th>Documentos</th></tr></thead>
+              <tbody id="testHistoryRows">
+                <tr><td colspan="7" class="empty-note">Selecciona un transformador para ver su historial.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============ DETALLE DE PRUEBA (modal de solo lectura) ============ -->
+    <div class="modal-backdrop" id="testDetailModalBackdrop" onclick="closeTestDetailModal_()"></div>
+    <div class="modal modal-wide" id="testDetailModal" role="dialog" aria-modal="true" aria-labelledby="testDetailModalTitle">
+      <div class="modal-head">
+        <h3 id="testDetailModalTitle">Detalle de la prueba</h3>
+        <button type="button" class="modal-close" onclick="closeTestDetailModal_()" aria-label="Cerrar">&times;</button>
+      </div>
+      <div class="modal-body" id="testDetailModalBody"></div>
+    </div>
+
+    <!-- ============ TTR FORM (editable) ============ -->
+    <section id="view-ttr-form" hidden>
+      <div class="topbar">
+        <div>
+          <h1>Relación de transformación</h1>
+          <p id="ttrFormSubtitle">Relación de Transformación</p>
+        </div>
+        <div class="tenant-chip" id="ttrTenantChip">&mdash;</div>
+      </div>
+
+      <div class="view">
+        <span class="back-link" onclick="showView('pruebas')">&larr; Captura de prueba</span>
+
+        <div class="context-strip adam-oculto">
+          <div><span class="k">Grupo de conexión</span><span class="v" id="ttrVectorGroupLabel">&mdash;</span></div>
+          <div><span class="k">Tomas configuradas</span><span class="v num" id="tapCountLabel">&mdash;</span></div>
+          <div class="role-toggle">
+            <span class="k">Tu rol</span>
+            <span class="pill neutral" id="sessionRolePill">&mdash;</span>
+          </div>
+        </div>
+
+        <div class="test-grid">
+          <div>
+            <div class="ttr-exp" id="ttrExpectedBox"></div>
+
+            <div class="panel">
+              <div class="panel-head">
+                <h2>Lecturas por fase</h2>
+                <span class="state-pill warn" id="ttrTapCounter">&mdash;</span>
+              </div>
+              <div class="tap-chip-row" id="tapChipRow" role="group" aria-label="Toma"></div>
+              <div class="ttr-phases" id="ttrPhaseEntries"></div>
+              <div class="form-field-block">
+                <div class="field">
+                  <label for="ttrObservaciones">Observaciones</label>
+                  <textarea id="ttrObservaciones" placeholder="Escribir observación de campo" oninput="updateTtrObservaciones_(this.value)"></textarea>
+                </div>
+              </div>
+            </div>
+
+            <div class="panel">
+              <div class="panel-head"><h2>Datos de la prueba</h2></div>
+              <div class="form-field-block">
+                <div class="field">
+                  <label for="ttrInstrument">Instrumento utilizado</label>
+                  <input class="mono" id="ttrInstrument" list="instrumentCatalogList" placeholder="Marca, modelo o serie">
+                </div>
+                <div class="field">
+                  <label for="ttrVoltage">Tensión de prueba <span class="unit">(V)</span></label>
+                  <input class="mono" id="ttrVoltage" type="text" inputmode="decimal" placeholder="Pendiente">
+                </div>
+                <div class="field">
+                  <label for="ttrTempAmbiente">Temperatura ambiente <span class="unit">(&deg;C)</span></label>
+                  <input class="mono" id="ttrTempAmbiente" type="text" inputmode="decimal">
+                </div>
+                <div class="field">
+                  <label for="ttrHumedad">Humedad relativa <span class="unit">(%)</span></label>
+                  <input class="mono" id="ttrHumedad" type="text" inputmode="decimal">
+                </div>
+                <div class="field">
+                  <label for="ttrEvidence">Evidencia (PDF o foto, opcional)</label>
+                  <input id="ttrEvidence" type="file" accept="application/pdf,image/*">
+                </div>
+              </div>
+            </div>
+
+            <p class="sync-note" id="ttrSync" hidden></p>
+            <div class="foot-actions sticky" style="margin-top:8px;">
+              <span class="status-line" id="ttrSubmitStatus" hidden></span>
+              <button class="btn primary block" id="submitTtrBtn" onclick="submitTtr()">Guardar borrador</button>
+            </div>
+            <div class="foot-actions" style="margin-top:10px; padding-top:0; border-top:none;">
+              <button class="btn block" type="button" onclick="showView('detail')">Revisar dictamen e informe</button>
+              <button class="btn ghost block" type="button" id="ttrCancelEdit" onclick="cancelEditDraft_()" hidden>Descartar cambios sin guardar</button>
+            </div>
+            <p class="field-note" style="margin:10px 2px 18px;">La prueba queda como <strong>borrador</strong> hasta que un Supervisor o Administrador registre el dictamen. Puedes guardar con lecturas pendientes y completarla después.</p>
+
+            <div class="panel" id="matrixPanel">
+              <div class="panel-head">
+                <h2>Matriz de derivaciones personalizada</h2>
+                <span class="tag">custom_tap_ratio_matrix</span>
+              </div>
+              <div class="rbac-note" id="matrixLock">
+                <span>&#128274;</span>
+                <span>Solo lectura con tu rol actual. La edición de la matriz de derivaciones requiere rol Supervisor o Administrador.</span>
+              </div>
+              <div class="matrix-table-wrap">
+                <table class="matrix-table">
+                  <thead><tr><th>TAP</th><th>Tensión (V)</th><th>H1H2&ndash;X1X2</th><th>H2H3&ndash;X2X3</th><th>H3H1&ndash;X3X1</th><th></th></tr></thead>
+                  <tbody id="matrixRows"></tbody>
+                </table>
+              </div>
+              <div class="matrix-actions">
+                <button class="btn" id="addTapBtn" onclick="addTapRow()">+ Agregar TAP</button>
+                <button class="btn primary" id="saveMatrixBtn" onclick="saveMatrix()">Guardar matriz</button>
+                <span class="status-line" id="matrixSubmitStatus" hidden></span>
+              </div>
+            </div>
+          </div>
+
+          <div>
+            <div class="panel">
+              <div class="panel-head">
+                <h2>Evaluación &mdash; Toma <span id="previewTapLabel">&mdash;</span></h2>
+                <span class="hint">Vista previa</span>
+              </div>
+              <div id="ttrPreviewRows"></div>
+              <div class="verdict-banner" id="ttrVerdictBanner">Veredicto: &mdash;</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============ WINDING RESISTANCE FORM (editable) ============ -->
+    <section id="view-winding-form" hidden>
+      <div class="topbar">
+        <div>
+          <h1>Nueva prueba &middot; Resistencia de devanados</h1>
+          <p id="wrFormSubtitle">Desbalance entre fases</p>
+        </div>
+        <div class="tenant-chip" id="wrTenantChip">&mdash;</div>
+      </div>
+
+      <div class="view">
+        <span class="back-link" onclick="showView('detail')">&larr; Volver al transformador</span>
+
+        <div class="context-strip">
+          <div><span class="k">Un envío cubre</span><span class="v">Primario (varios TAPs) + secundario (una medición)</span></div>
+          <div><span class="k">Temperatura de devanado</span><span class="v">Obligatoria por TAP y para el secundario</span></div>
+          <div><span class="k">TAPs registrados</span><span class="v num" id="wrTapCountLabel">1</span></div>
+        </div>
+
+        <div class="field" style="max-width:420px;">
+          <label>&iquest;Qu&eacute; alcance tiene esta visita?</label>
+          <select id="wrScopeSelect" onchange="updateWrScope_(this.value)">
+            <option value="current">Solo la posici&oacute;n actual del conmutador</option>
+            <option value="all">Todas las posiciones del TAP</option>
+          </select>
+          <div class="field-note">"Solo la posición actual" deja un único TAP listo para digitar (el que está en servicio hoy). "Todas las posiciones" habilita agregar/quitar TAPs para un levantamiento completo.</div>
+        </div>
+        <div class="test-grid">
+          <div class="panel" id="wrPanelPrimario">
+            <label class="panel-head oil-section-head">
+              <span class="oil-section-toggle-group">
+                <input type="checkbox" id="wrSectionPrimario" checked onchange="toggleWrSection_('primario')">
+                <h2>Primario &mdash; Lecturas por TAP</h2>
+              </span>
+              <span class="hint">Agrega los TAPs que midas en esta visita</span>
+            </label>
+            <div id="wrBodyPrimario">
+              <div class="form-field-block">
+                <div class="field">
+                  <label>Instrumento utilizado</label>
+                  <input class="mono" id="wrInstrument" placeholder="Marca, modelo o serie" list="instrumentCatalogList">
+                </div>
+                <div class="field" style="max-width:150px;">
+                  <label>Temp. ambiente (&deg;C)</label>
+                  <input class="mono" id="wrTempAmbiente" type="text" inputmode="decimal" pattern="[0-9]*[.,]?-?[0-9]*">
+                </div>
+                <div class="field" style="max-width:150px;">
+                  <label>Humedad relativa (%)</label>
+                  <input class="mono" id="wrHumedad" type="text" inputmode="decimal" pattern="[0-9]*[.,]?[0-9]*">
+                </div>
+              </div>
+              <div class="tap-chip-row" id="wrTapChipRow"></div>
+              <div class="form-field-block">
+                <div class="field" style="max-width:220px;">
+                  <label>Unidad de resistencia &mdash; primario</label>
+                  <select id="wrResistanceUnitSelectPrimary" onchange="updateWrResistanceUnit_('Primary', this.value)">
+                    <option value="ohm">&Omega; (ohmios)</option>
+                    <option value="milliohm">m&Omega; (miliohmios)</option>
+                    <option value="microohm">&micro;&Omega; (microohmios)</option>
+                  </select>
+                  <div class="field-note">Según lo que muestre tu micro-ohmetro — se guarda siempre en Ω.</div>
+                </div>
+              </div>
+              <div class="form-field-block">
+                <div class="field" style="max-width:220px;">
+                  <label>Temperatura de devanado &mdash; TAP <span id="wrTempTapLabel">&mdash;</span> (&deg;C) <span style="color:var(--danger);">*</span></label>
+                  <input class="mono" id="wrTemp" type="text" inputmode="decimal" pattern="[0-9]*[.,]?-?[0-9]*" oninput="updateWrTemp(this.value)">
+                </div>
+              </div>
+              <div class="phase-entry-grid" id="wrPhaseEntries"></div>
+              <div class="matrix-actions" id="wrTapActionsRow">
+                <button class="btn" onclick="addWrTap()">+ Agregar TAP</button>
+                <button class="btn" id="removeWrTapBtn" onclick="removeWrTap()">Quitar TAP actual</button>
+              </div>
+            </div>
+            <div class="form-field-block">
+              <div class="field">
+                <label>Evidencia (PDF o foto, opcional)</label>
+                <input id="wrEvidence" type="file" accept="application/pdf,image/*">
+              </div>
+            </div>
+            <p class="field-note">Marca solo lo que se probó en esta visita — primario, secundario, o ambos. Al enviar, la prueba queda como <strong>Borrador</strong> pendiente de certificación — el informe se genera solo cuando un Supervisor o Administrador la certifique.</p>
+            <div class="submit-row">
+              <button class="btn primary" id="submitWrBtn" onclick="submitWinding()">Enviar prueba</button>
+              <span class="status-line" id="wrSubmitStatus" hidden></span>
+            </div>
+          </div>
+
+          <div id="wrPreviewPrimario">
+            <div class="panel">
+              <div class="panel-head">
+                <h2>Vista previa &mdash; TAP <span id="wrPreviewTapLabel">&mdash;</span></h2>
+                <span class="hint">Umbral de desbalance 5&nbsp;%</span>
+              </div>
+              <div id="wrPreviewRows"></div>
+              <div class="verdict-banner" id="wrVerdictBanner">Veredicto: &mdash;</div>
+            </div>
+          </div>
+
+          <div class="panel" id="wrPanelSecundario">
+            <label class="panel-head oil-section-head">
+              <span class="oil-section-toggle-group">
+                <input type="checkbox" id="wrSectionSecundario" checked onchange="toggleWrSection_('secundario')">
+                <h2>Devanado secundario</h2>
+              </span>
+              <span class="hint">Sin cambiador de tomas &mdash; una sola medición</span>
+            </label>
+            <div id="wrBodySecundario">
+              <div class="form-field-block">
+                <div class="field" style="max-width:220px;">
+                  <label>Unidad de resistencia &mdash; secundario</label>
+                  <select id="wrResistanceUnitSelectSecondary" onchange="updateWrResistanceUnit_('Secondary', this.value)">
+                    <option value="ohm">&Omega; (ohmios)</option>
+                    <option value="milliohm">m&Omega; (miliohmios)</option>
+                    <option value="microohm">&micro;&Omega; (microohmios)</option>
+                  </select>
+                  <div class="field-note">Puede ser distinta a la del primario — se guarda siempre en Ω.</div>
+                </div>
+              </div>
+              <div class="form-field-block">
+                <div class="field" style="max-width:220px;">
+                  <label>Temperatura de devanado (&deg;C) <span style="color:var(--danger);">*</span></label>
+                  <input class="mono" id="wrSecondaryTemp" type="text" inputmode="decimal" pattern="[0-9]*[.,]?-?[0-9]*" oninput="updateWrSecondaryTemp(this.value)">
+                </div>
+              </div>
+              <div class="phase-entry-grid" id="wrSecondaryPhaseEntries"></div>
+            </div>
+          </div>
+
+          <div id="wrPreviewSecundario">
+            <div class="panel">
+              <div class="panel-head">
+                <h2>Vista previa &mdash; Secundario</h2>
+                <span class="hint">Umbral de desbalance 5&nbsp;%</span>
+              </div>
+              <div id="wrSecondaryPreviewRows"></div>
+              <div class="verdict-banner" id="wrSecondaryVerdictBanner">Veredicto: &mdash;</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============ ACEITE DIELÉCTRICO ============ -->
+    <section id="view-oil-form" hidden>
+      <div class="topbar">
+        <div>
+          <h1>Nueva prueba &middot; Aceite diel&eacute;ctrico</h1>
+          <p id="oilFormSubtitle">Marca solo las secciones que apliquen a esta visita</p>
+        </div>
+        <div class="tenant-chip" id="oilTenantChip">&mdash;</div>
+      </div>
+
+      <div class="view">
+        <span class="back-link" onclick="showView('detail')">&larr; Volver al transformador</span>
+
+        <div class="test-grid">
+          <div>
+            <!-- Datos comunes de la muestra (siempre visibles) -->
+            <div class="panel">
+              <div class="panel-head">
+                <h2>Datos de la muestra</h2>
+              </div>
+              <div class="form-field-block">
+                <div class="field">
+                  <label>Muestra tomada por</label>
+                  <input id="oilSampleBy" oninput="refreshOil()">
+                </div>
+                <div class="field">
+                  <label>Fecha de muestreo</label>
+                  <input type="date" id="oilSampleDate" onchange="refreshOil()">
+                </div>
+                <div class="field">
+                  <label>Temperatura del aceite (&deg;C)</label>
+                  <input class="mono" id="oilTempAceite" type="text" inputmode="decimal" pattern="[0-9]*[.,]?-?[0-9]*" oninput="refreshOil()">
+                </div>
+                <div class="field">
+                  <label>Humedad relativa (%)</label>
+                  <input class="mono" id="oilHumedadRelativa" type="text" inputmode="decimal" pattern="[0-9]*[.,]?[0-9]*" oninput="refreshOil()">
+                </div>
+                <div class="field">
+                  <label>Temperatura del laboratorio (&deg;C)</label>
+                  <input class="mono" id="oilTempLaboratorio" type="text" inputmode="decimal" pattern="[0-9]*[.,]?-?[0-9]*" oninput="refreshOil()">
+                </div>
+              </div>
+              <div class="form-field-block">
+                <div class="field">
+                  <label>Certificado del ente acreditado (PDF/foto)</label>
+                  <input id="oilCertificate" type="file" accept="application/pdf,image/*">
+                </div>
+              </div>
+            </div>
+
+            <!-- Sección A: Fisicoquímico -->
+            <div class="panel" id="oilPanelFisicoquimico">
+              <label class="panel-head oil-section-head">
+                <span class="oil-section-toggle-group">
+                  <input type="checkbox" id="oilSectionFisicoquimico" onchange="toggleOilSection_('fisicoquimico')">
+                  <h2>Fisicoquímico</h2>
+                </span>
+                <span class="hint">7 ensayos ASTM</span>
+              </label>
+              <div id="oilBodyFisicoquimico" hidden>
+                <div class="phase-entry-grid-2col">
+                  <div class="field">
+                    <label>Agua &mdash; ASTM D1533-20 (ppm)</label>
+                    <input class="mono" id="oilAgua" type="text" inputmode="decimal" pattern="[0-9]*[.,]?[0-9]*" oninput="refreshOil()">
+                  </div>
+                  <div class="field">
+                    <label>Rigidez diel&eacute;ctrica, VDE 2mm &mdash; ASTM D1816-12(2019) (kV)</label>
+                    <input class="mono" id="oilRigidez" type="text" inputmode="decimal" pattern="[0-9]*[.,]?[0-9]*" oninput="refreshOil()">
+                  </div>
+                  <div class="field">
+                    <label>Tensi&oacute;n interfacial &mdash; ASTM D971-20 (dinas/cm)</label>
+                    <input class="mono" id="oilTension" type="text" inputmode="decimal" pattern="[0-9]*[.,]?[0-9]*" oninput="refreshOil()">
+                  </div>
+                  <div class="field">
+                    <label>N&uacute;mero &aacute;cido &mdash; ASTM D974-22 (mg KOH/g)</label>
+                    <input class="mono" id="oilAcidez" type="text" inputmode="decimal" pattern="[0-9]*[.,]?[0-9]*" oninput="refreshOil()">
+                  </div>
+                  <div class="field">
+                    <label>Densidad relativa &mdash; ASTM D1298-12b(2017)e1</label>
+                    <input class="mono" id="oilDensidad" type="text" inputmode="decimal" pattern="[0-9]*[.,]?[0-9]*" oninput="refreshOil()">
+                  </div>
+                  <div class="field">
+                    <label>Color &mdash; ASTM D1500-24 (0.5&ndash;8.0)</label>
+                    <select id="oilColorAstm" onchange="refreshOil()">
+                      <option value="">&mdash;</option>
+                      <option>0.5</option><option>1.0</option><option>1.5</option><option>2.0</option>
+                      <option>2.5</option><option>3.0</option><option>3.5</option><option>4.0</option>
+                      <option>4.5</option><option>5.0</option><option>5.5</option><option>6.0</option>
+                      <option>6.5</option><option>7.0</option><option>7.5</option><option>8.0</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label>Examen visual &mdash; ASTM D1524-15(2022)</label>
+                    <select id="oilExamenVisual" onchange="refreshOil()">
+                      <option value="">&mdash; sin observar &mdash;</option>
+                      <option>Claro, sin part&iacute;culas</option>
+                      <option>Con part&iacute;culas en suspensi&oacute;n</option>
+                      <option>Con sedimentos</option>
+                      <option>Turbio</option>
+                    </select>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Sección B: DGA -->
+            <div class="panel" id="oilPanelDga">
+              <label class="panel-head oil-section-head">
+                <span class="oil-section-toggle-group">
+                  <input type="checkbox" id="oilSectionDga" onchange="toggleOilSection_('dga')">
+                  <h2>Cromatograf&iacute;a de Gases Disueltos (DGA)</h2>
+                </span>
+                <span class="hint">ASTM D3612-02(2017), M&eacute;todo C</span>
+              </label>
+              <div id="oilBodyDga" hidden>
+                <div class="phase-entry-grid-3col" id="oilDgaGrid"></div>
+              </div>
+            </div>
+
+            <!-- Sección C: PCB -->
+            <div class="panel" id="oilPanelPcb">
+              <label class="panel-head oil-section-head">
+                <span class="oil-section-toggle-group">
+                  <input type="checkbox" id="oilSectionPcb" onchange="toggleOilSection_('pcb')">
+                  <h2>Cromatograf&iacute;a de PCB</h2>
+                </span>
+                <span class="hint">ASTM D4059-00(2018) &middot; ente acreditado IDEAM</span>
+              </label>
+              <div id="oilBodyPcb" hidden>
+                <div class="phase-entry-grid-3col" id="oilPcbGrid"></div>
+                <div class="result-row"><span class="phase-name">Total PCB</span><span class="mono" id="oilPcbTotal">&mdash;</span></div>
+                <div class="result-row"><span class="phase-name">Veredicto PCB</span><span class="mono" id="oilPcbVerdictLabel">&mdash;</span></div>
+              </div>
+            </div>
+
+            <p class="field-note">Al enviar, la prueba queda como <strong>Borrador</strong> pendiente de certificación — el informe se genera solo cuando un Supervisor o Administrador la certifique.</p>
+            <div class="submit-row">
+              <button class="btn primary" id="submitOilBtn" onclick="submitOil()">Enviar prueba de aceite</button>
+              <span class="status-line" id="oilSubmitStatus" hidden></span>
+            </div>
+          </div>
+
+          <div>
+            <div class="panel">
+              <div class="panel-head">
+                <h2>Vista previa del dictamen</h2>
+                <span class="hint">Local, no oficial</span>
+              </div>
+              <div id="oilPreviewRows"></div>
+              <div class="verdict-banner" id="oilVerdictBanner">Activa al menos una sección</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============ RESISTENCIA DE AISLAMIENTO (MEGGER, DAR/IP) ============ -->
+    <section id="view-insulation-form" hidden>
+      <div class="topbar">
+        <div>
+          <h1>Nueva prueba &middot; Resistencia de aislamiento</h1>
+          <p id="insulationFormSubtitle">Megger &mdash; DAR e IP por combinación de devanado</p>
+        </div>
+        <div class="tenant-chip" id="insulationTenantChip">&mdash;</div>
+      </div>
+
+      <div class="view">
+        <span class="back-link" onclick="showView('detail')">&larr; Volver al transformador</span>
+
+        <div class="context-strip">
+          <div><span class="k">DAR</span><span class="v">R(60s) / R(30s)</span></div>
+          <div><span class="k">IP</span><span class="v">R(10min) / R(60s)</span></div>
+          <div><span class="k">Temperatura de devanado</span><span class="v">Obligatoria, una sola vez</span></div>
+        </div>
+
+        <div class="test-grid">
+          <div class="panel">
+            <div class="panel-head">
+              <h2>Lecturas por combinación (AT-BT, AT-Tierra, BT-Tierra)</h2>
+              <span class="hint">Megóhmetro</span>
+            </div>
+            <div class="form-field-block">
+              <div class="field">
+                <label>Instrumento utilizado</label>
+                <input class="mono" id="insulationInstrument" placeholder="Marca, modelo o serie" list="instrumentCatalogList">
+              </div>
+              <div class="field" style="max-width:220px;">
+                <label>Temperatura de devanado (&deg;C) <span style="color:var(--danger);">*</span></label>
+                <input class="mono" id="insulationTemp" type="text" inputmode="decimal" pattern="[0-9]*[.,]?-?[0-9]*" oninput="updateInsulationTemp(this.value)">
+              </div>
+              <div class="field" style="max-width:220px;">
+                <label>Tensión de prueba del megóhmetro (V)</label>
+                <select id="insulationTensionPrueba" onchange="updateInsulationTensionPrueba_(this.value)">
+                  <option value="500">500 V</option>
+                  <option value="1000" selected>1000 V</option>
+                  <option value="2500">2500 V</option>
+                  <option value="5000">5000 V</option>
+                </select>
+              </div>
+              <div class="field" style="max-width:150px;">
+                <label>Temp. ambiente (&deg;C)</label>
+                <input class="mono" id="insulationTempAmbiente" type="text" inputmode="decimal" pattern="[0-9]*[.,]?-?[0-9]*">
+              </div>
+              <div class="field" style="max-width:150px;">
+                <label>Humedad relativa (%)</label>
+                <input class="mono" id="insulationHumedad" type="text" inputmode="decimal" pattern="[0-9]*[.,]?[0-9]*">
+              </div>
+            </div>
+            <div class="form-field-block">
+              <div class="field">
+                <label>Método</label>
+                <select id="insulationMetodo" onchange="updateInsulationMetodo_(this.value)">
+                  <option value="completo" selected>Completo (DAR/IP)</option>
+                  <option value="simple">Simple (lectura al minuto)</option>
+                </select>
+                <div class="field-note">"Simple" es para cuando en campo solo se tomó una lectura de resistencia (ej. al minuto), sin las lecturas adicionales de tiempo que arman el DAR/IP — no exige esos datos.</div>
+              </div>
+            </div>
+            <div class="phase-entry-grid" id="insulationCombinationEntries"></div>
+            <div class="form-field-block">
+              <div class="field">
+                <label>Evidencia (PDF o foto, opcional)</label>
+                <input id="insulationEvidence" type="file" accept="application/pdf,image/*">
+              </div>
+            </div>
+            <p class="field-note">Al enviar, la prueba queda como <strong>Borrador</strong> pendiente de certificación — el informe se genera solo cuando un Supervisor o Administrador la certifique.</p>
+            <div class="submit-row">
+              <button class="btn primary" id="submitInsulationBtn" onclick="submitInsulation()">Enviar prueba</button>
+              <span class="status-line" id="insulationSubmitStatus" hidden></span>
+            </div>
+          </div>
+
+          <div>
+            <div class="panel">
+              <div class="panel-head">
+                <h2>Vista previa</h2>
+                <span class="hint">DAR/IP &lt; 1.0 &rarr; malo</span>
+              </div>
+              <div id="insulationPreviewRows"></div>
+              <div class="verdict-banner" id="insulationVerdictBanner">Veredicto: &mdash;</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============ CALIBRACIONES ============ -->
+    <section id="view-calibrations" hidden>
+      <div class="topbar">
+        <div>
+          <h1>Calibraciones</h1>
+          <p>Instrumentos de medición del taller con semáforo de vigencia</p>
+        </div>
+      </div>
+      <div class="view" id="calibrationsViewBody"></div>
+    </section>
+
+    <!-- ============ CALIBRACIONES — editar instrumento ============ -->
+    <div class="modal-backdrop" id="editCalibracionModalBackdrop"></div>
+    <div class="modal" id="editCalibracionModal" role="dialog" aria-modal="true" aria-labelledby="editCalibracionModalTitle">
+      <div class="modal-head">
+        <h3 id="editCalibracionModalTitle">Editar instrumento</h3>
+        <button type="button" class="modal-close" onclick="closeEditCalibracionModal_()" aria-label="Cerrar">&times;</button>
+      </div>
+      <form class="modal-body" id="editCalibracionForm">
+        <div class="field"><label>Modelo</label><input id="editCalModelo" required></div>
+        <div class="field"><label>N&uacute;mero de serie</label><input class="mono" id="editCalSerie" required></div>
+        <div class="field"><label>Fabricante</label><input id="editCalFabricante"></div>
+        <div class="field"><label>Ente acreditado</label><input id="editCalEnte"></div>
+        <div class="field"><label>Fecha &uacute;ltima calibraci&oacute;n</label><input type="date" id="editCalFechaUltima"></div>
+        <div class="field"><label>Fecha pr&oacute;xima calibraci&oacute;n</label><input type="date" id="editCalFechaProxima" required></div>
+        <div class="field"><label>Reemplazar certificado (opcional)</label><input id="editCalFile" type="file" accept="application/pdf,image/*"></div>
+        <button class="btn primary" type="submit" style="width:100%;">Guardar cambios</button>
+        <span class="status-line" id="editCalibracionStatus" hidden></span>
+      </form>
+    </div>
+
+    <!-- ============ DOCUMENTOS E INFORMES ============ -->
+    <section id="view-documents" hidden>
+      <div class="topbar">
+        <div>
+          <h1>Documentos</h1>
+          <p>Carpeta de Drive por Sitio, certificados automáticos y subida manual</p>
+        </div>
+      </div>
+      <div class="view" id="documentsViewBody"></div>
+    </section>
+
+  </main>
+
+  <!-- ============ NAVEGACIÓN INFERIOR (móvil, operación a una mano) ============ -->
+  <nav class="bottom-nav" id="bottomNav" aria-label="Navegación principal">
+    <button type="button" class="bottom-nav-item" data-view="home"><span class="bn-ico"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 11l8-7 8 7v8a1 1 0 0 1-1 1h-4v-6h-6v6H5a1 1 0 0 1-1-1z"/></svg></span><span>Inicio</span></button>
+    <button type="button" class="bottom-nav-item" data-view="pruebas"><span class="bn-ico"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l2-5 4 10 2-5h6"/></svg></span><span>Pruebas</span></button>
+    <button type="button" class="bottom-nav-item" data-view="informes" id="bottomNavInformes"><span class="bn-ico"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7 3h7l4 4v13a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1z"/><path d="M14 3v4h4M9 12h6M9 16h6"/></svg></span><span>Informes</span></button>
+    <!-- Ofertas: insertado por adam.js según el rol -->
+  </nav>
+
+  <!-- Hoja de acciones: elegir tipo de prueba para el equipo activo -->
+  <div class="sheet-backdrop" id="testSheetBackdrop"></div>
+  <div class="action-sheet" id="testActionSheet">
+    <div class="action-sheet-handle"></div>
+    <h3>Nueva prueba</h3>
+    <p class="action-sheet-hint" id="testSheetSubtitle">Selecciona primero un equipo</p>
+    <button type="button" class="action-sheet-item" data-view="ttr-form">
+      <svg width="18" height="18" viewBox="0 0 16 16" fill="none"><path d="M2 13.5 6 5l2.5 5L10 6.5l4 7" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" stroke-linecap="round"/></svg>
+      Prueba TTR
+    </button>
+    <button type="button" class="action-sheet-item" data-view="winding-form">
+      <svg width="18" height="18" viewBox="0 0 16 16" fill="none"><path d="M2 8c1-2 2-3 3-3s2 4 3 4 2-4 3-4 2 1 3 3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      Resistencia de devanados
+    </button>
+    <button type="button" class="action-sheet-item" data-view="oil-form">
+      <svg width="18" height="18" viewBox="0 0 16 16" fill="none"><path d="M8 1.5c2 2.6 4 5.1 4 7.3a4 4 0 1 1-8 0c0-2.2 2-4.7 4-7.3z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>
+      Aceite dieléctrico
+    </button>
+    <button type="button" class="action-sheet-item" data-view="insulation-form">
+      <svg width="18" height="18" viewBox="0 0 16 16" fill="none"><path d="M8 1.5 2.5 4v4c0 3.6 2.3 6.5 5.5 7.5 3.2-1 5.5-3.9 5.5-7.5V4z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>
+      Resistencia de aislamiento
+    </button>
+  </div>
+
+  <!-- Hoja de acciones: "Más" (cuenta, administración, cierre de sesión) -->
+  <div class="sheet-backdrop" id="moreSheetBackdrop"></div>
+  <div class="action-sheet" id="moreActionSheet">
+    <div class="action-sheet-handle"></div>
+    <h3>Menú</h3>
+    <p class="action-sheet-hint"><span id="moreSheetUser">&mdash;</span></p>
+    <button type="button" class="action-sheet-item" data-view="sites"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 21V4h9v17M14 9h5v12M3 21h18M8 8h3M8 12h3M8 16h3"/></svg>Clientes</button>
+    <button type="button" class="action-sheet-item" data-view="dashboard"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2L4 14h7l-1 8 9-12h-7z"/></svg>Equipos</button>
+    <button type="button" class="action-sheet-item" data-view="detail"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="3" width="14" height="18" rx="2"/><path d="M9 8h6M9 12h6M9 16h4"/></svg>Expediente del equipo</button>
+    <button type="button" class="action-sheet-item" data-view="calibrations"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>Calibraciones</button>
+    <button type="button" class="action-sheet-item" id="moreSheetDocumentsItem" data-view="documents"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>Documentos</button>
+    <!-- Datos de la empresa y Usuarios: insertados por JS solo para el Administrador -->
+    <button type="button" class="action-sheet-item" data-view="login">
+      <svg width="18" height="18" viewBox="0 0 16 16" fill="none"><path d="M6 2H3.5a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1H6M10 11l3-3-3-3M13 8H6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      Cerrar sesión
+    </button>
+  </div>
+
+  <!-- Modal de contexto: pide Cliente/Proyecto y/o Equipo cuando faltan para
+       continuar a Equipos o a una prueba, sin salir de donde estabas. -->
+  <div class="modal-backdrop" id="contextModalBackdrop"></div>
+  <div class="modal" id="contextModal" role="dialog" aria-modal="true" aria-labelledby="contextModalTitle">
+    <div class="modal-head">
+      <h3 id="contextModalTitle">&mdash;</h3>
+      <button type="button" class="modal-close" onclick="closeContextModal_()" aria-label="Cerrar">&times;</button>
+    </div>
+    <div class="modal-body" id="contextModalBody"></div>
+  </div>
+
+  <!-- Sugerencias para "Instrumento utilizado" (TTR/Devanados/Aislamiento) —
+       alimentado desde el catálogo de Calibraciones, el campo sigue siendo
+       texto libre por debajo (ver CLAUDE.md, sección instrument_used). -->
+  <datalist id="instrumentCatalogList"></datalist>
+
+  <!-- Nombre del operador: se pide una sola vez por celular/navegador (no por
+       sesión) para saber quién digitó cada dato cuando varios técnicos
+       comparten una misma cuenta — sin botón de cerrar ni cierre por click en
+       el fondo, a propósito: no es opcional. -->
+  <div class="modal-backdrop" id="operatorNameModalBackdrop"></div>
+  <div class="modal" id="operatorNameModal" role="dialog" aria-modal="true" aria-labelledby="operatorNameModalTitle">
+    <div class="modal-head">
+      <h3 id="operatorNameModalTitle">¿Cómo te llamas?</h3>
+    </div>
+    <div class="modal-body">
+      <p class="field-note">Este nombre queda guardado en este celular para identificar quién registró cada prueba, aparte del usuario con el que iniciaste sesión — útil cuando varios técnicos comparten una misma cuenta.</p>
+      <form id="operatorNameForm" style="display:flex; flex-direction:column; gap:13px;">
+        <div class="field"><label>Tu nombre completo</label><input id="operatorNameInput" required autofocus></div>
+        <button class="btn primary" type="submit">Continuar</button>
+      </form>
+    </div>
+  </div>
+</div>
+
+<script src="config.js?v=202612141434"></script>
+<script src="app.js?v=202612141434"></script>
+<script src="adam.js?v=202612141434"></script>
+</body>
+</html>

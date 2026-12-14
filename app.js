@@ -1,0 +1,4963 @@
+'use strict';
+
+/* ============================================================
+   Transformadores eléctricos · Adán Hernández — app.js (base heredada del clon neutral; lo nuevo está en adam.js)
+   Lógica de UI + cliente HTTP contra el backend Apps Script
+   (backend-apps-script/Código.gs).
+   ============================================================ */
+
+// ---------------------------------------------------------------
+// Configuración de conexión
+// ---------------------------------------------------------------
+
+/** Dirección del servidor (Web App de Apps Script, termina en /exec). Se define en config.js para que el entorno de
+ *  PRUEBA y el de producción usen el mismo código y solo cambie ese archivo. */
+const API_WEBHOOK_URL = (window.APP_CONFIG && window.APP_CONFIG.apiUrl) || '';
+
+/** Servicio de autenticación: login, cambio de contraseña, creación de usuarios. */
+const CONTROL_ACCESO_URL = API_WEBHOOK_URL;
+
+/** Identificador de esta app dentro de autenticación propia (fila en la hoja Config). */
+const APP_ID = "TRANSFORMADORES_AH";
+
+const TOLERANCE_PERCENT = 0.5;
+const UNBALANCE_THRESHOLD = 5.0;
+const UNBALANCE_OBSERVE_THRESHOLD = 2.0;
+
+/** Debe reflejar exactamente VECTOR_GROUP_MULTIPLIERS en Código.gs (calculateTtr_) —
+ *  es la vista previa local del mismo cálculo que hace el backend al guardar. Si
+ *  cambias un factor o agregas un grupo, cámbialo en los dos lados. */
+const VECTOR_GROUP_MULTIPLIERS = {
+  Dyn11: Math.sqrt(3), Dyn5: Math.sqrt(3), Dyn1: Math.sqrt(3), Dyn7: Math.sqrt(3),
+  Yyn0: 1, Yyn6: 1, Dd0: 1,
+  Yd1: 1 / Math.sqrt(3), Yd11: 1 / Math.sqrt(3),
+  Ynd1: 1 / Math.sqrt(3), Ynd11: 1 / Math.sqrt(3)
+};
+
+/** Debe reflejar exactamente los umbrales de calculateOilAnalysis_ en Código.gs. */
+const OIL_ACIDEZ_MAX = 0.15;
+const OIL_TENSION_INTERFACIAL_MIN = 24;
+const OIL_RIGIDEZ_MIN = 30;
+const OIL_HUMEDAD_MAX = 35;
+const OIL_PCB_LIMITE_PPM = 50; // Res. 222 de 2011, MinAmbiente
+
+const OIL_DGA_GASES = [
+  { key: 'h2', label: 'Hidrógeno (H₂)' },
+  { key: 'o2', label: 'Oxígeno (O₂)' },
+  { key: 'n2', label: 'Nitrógeno (N₂)' },
+  { key: 'ch4', label: 'Metano (CH₄)' },
+  { key: 'co', label: 'Monóxido de carbono (CO)' },
+  { key: 'co2', label: 'Dióxido de carbono (CO₂)' },
+  { key: 'c2h2', label: 'Acetileno (C₂H₂)' },
+  { key: 'c2h4', label: 'Etileno (C₂H₄)' },
+  { key: 'c2h6', label: 'Etano (C₂H₆)' }
+];
+
+const OIL_PCB_AROCLORES = ['aroclor_1016', 'aroclor_1221', 'aroclor_1232', 'aroclor_1242', 'aroclor_1248', 'aroclor_1254', 'aroclor_1260'];
+
+// ---------------------------------------------------------------
+// Estado global de la aplicación
+// ---------------------------------------------------------------
+
+var state = {
+  token: null,
+  username: null,
+  role: null,
+  allowedApps: [],
+  pendingOldUsuario: null,
+  pendingOldPassword: null,
+  sites: [],
+  currentSiteId: null,
+  currentSite: null,
+  transformers: [],
+  currentTransformerId: null,
+  currentTransformer: null,
+  currentTests: [],
+  editingDraftTestId: null,
+  editingTestType: null,
+  pendingContextTarget: null,
+  ttr: { currentTap: null, readings: {}, observaciones: '', sync: 'limpio' },
+  matrix: { taps: [] },
+  wr: { currentTap: null, readings: {}, secondary: null },
+  oil: { rigidez: null, humedad: null, acidez: null, tension: null },
+  insulation: { windingTemperatureC: 20, phases: {} },
+  documents: [],
+  ofertas: [],
+  currentOfertaId: null,
+  calibraciones: [],
+  currentCalibracionId: null
+};
+
+/** "12,5" -> 12.5. parseFloat NUNCA debe usarse directo sobre un input de usuario: se detiene en la coma y trunca el valor sin avisar. */
+function parseDecimal_(value) {
+  if (value === null || value === undefined) return NaN;
+  return parseFloat(String(value).trim().replace(',', '.'));
+}
+
+// ---------------------------------------------------------------
+// Cliente HTTP contra Apps Script
+//
+// Dos particularidades del Web App que este cliente absorbe:
+//  1. El transporte SIEMPRE responde 200 (Apps Script no permite fijar un
+//     código de estado real) — el estado real viaja en body.status.
+//  2. El POST usa Content-Type: text/plain;charset=utf-8 para evitar el
+//     preflight de CORS al llamar desde GitHub Pages hacia script.google.com;
+//     Código.gs parsea el cuerpo como JSON sin depender del content-type.
+// ---------------------------------------------------------------
+
+function ApiError(status, message) {
+  this.name = 'ApiError';
+  this.status = status;
+  this.message = message;
+}
+ApiError.prototype = Object.create(Error.prototype);
+ApiError.prototype.constructor = ApiError;
+
+/** Reintento automático (2026-10-01, caso real en campo: "no se pudo guardar
+ *  el equipo" sin ningún rastro ni en la base de datos ni en el registro de
+ *  Ejecuciones de Apps Script — la petición nunca llegó a ejecutarse,
+ *  rechazada por la infraestructura de Google antes de invocar el script).
+ *
+ *  GET siempre es seguro reintentar (solo lee, nunca duplica nada).
+ *
+ *  POST es el caso delicado: esta misma sesión confirmó varias veces que una
+ *  respuesta "inválida" (`res.json()` falla porque el cuerpo es HTML, no
+ *  JSON) a veces en realidad SÍ llegó a ejecutar la acción en el servidor —
+ *  reintentar a ciegas en ese caso duplicaría el registro (un equipo, una
+ *  prueba, una certificación). Por eso un POST SOLO se reintenta cuando
+ *  `fetch()` nunca llegó a recibir ninguna respuesta (falla real de red:
+ *  "Failed to fetch", sin conexión) — ahí sí se puede asumir con confianza
+ *  que el servidor nunca se enteró. Cuando SÍ hubo respuesta pero no se pudo
+ *  interpretar como JSON, un POST no se reintenta solo — sigue cayendo en el
+ *  flujo existente de "quedó pendiente de sincronizar" con reintento manual
+ *  (ver handleCreateTransformerSubmit/retryPendingTransformer_), que si
+ *  vuelve a fallar reintenta el MISMO payload, no uno nuevo. */
+var API_MAX_AUTO_RETRIES_ = 2;
+
+function callApi(action, method, payload, _retryCount) {
+  _retryCount = _retryCount || 0;
+  if (!state.token) {
+    return Promise.reject(new ApiError(0, 'No hay una sesión activa (token ausente)'));
+  }
+
+  var body = Object.assign({ action: action, token: state.token }, payload || {});
+  var request;
+
+  if (method === 'GET') {
+    var qs = Object.keys(body)
+      .filter(function (k) { return body[k] !== undefined && body[k] !== null && typeof body[k] !== 'object'; })
+      .map(function (k) { return encodeURIComponent(k) + '=' + encodeURIComponent(body[k]); })
+      .join('&');
+    request = fetch(API_WEBHOOK_URL + '?' + qs, { method: 'GET' });
+  } else {
+    request = fetch(API_WEBHOOK_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify(body)
+    });
+  }
+
+  return request
+    .then(function (res) {
+      return res.json().catch(function () {
+        var parseErr = new ApiError(0, 'El servidor respondió algo que no se pudo interpretar');
+        parseErr.responseReceived = true; // sí hubo respuesta — solo no era JSON
+        throw parseErr;
+      });
+    })
+    .then(function (json) {
+      if (json.status === 402) {
+        showView('suspended');
+        throw new ApiError(402, json.message || 'Servicio suspendido');
+      }
+      if (json.status === 403) {
+        // Token inválido/expirado: no es un problema de facturación, así que se
+        // regresa al login (no a la pantalla de "suspendido") con un aviso genérico.
+        state.token = null;
+        showView('login');
+        var loginErr = document.getElementById('loginError');
+        if (loginErr) setStatus_(loginErr, 'Tu sesión no es válida o expiró. Vuelve a iniciar sesión.', false, true);
+        throw new ApiError(403, json.message || 'Sesión inválida');
+      }
+      if (json.status >= 400) {
+        throw new ApiError(json.status, json.message || ('Error ' + json.status));
+      }
+      return json.data;
+    })
+    .catch(function (err) {
+      var apiErr = err instanceof ApiError ? err : new ApiError(0, 'No se pudo contactar el backend: ' + err.message);
+      var responseReceived = !!(err instanceof ApiError && err.responseReceived);
+      var isGet = method === 'GET';
+      var canRetry = apiErr.status === 0 && _retryCount < API_MAX_AUTO_RETRIES_ && (isGet || !responseReceived);
+      if (canRetry) {
+        return new Promise(function (resolve) { setTimeout(resolve, 1200 * (_retryCount + 1)); })
+          .then(function () { return callApi(action, method, payload, _retryCount + 1); });
+      }
+      throw apiErr;
+    });
+}
+
+/** Cliente para autenticación propia (login, changePassword, createUser). Contrato distinto: {ok, ...}, no {status, ...}. */
+function callAuthApi(action, payload) {
+  var body = Object.assign({ action: action }, payload || {});
+  return fetch(CONTROL_ACCESO_URL, {
+    method: 'POST',
+    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+    body: JSON.stringify(body)
+  }).then(function (res) { return res.json(); });
+}
+
+function mapAuthError_(code) {
+  var map = {
+    credenciales_incompletas: 'Completa usuario y contraseña',
+    credenciales_invalidas: 'Usuario o contraseña incorrectos',
+    usuario_inactivo: 'Este usuario está inactivo',
+    servicio_suspendido: 'Servicio suspendido',
+    datos_incompletos: 'Faltan datos obligatorios',
+    password_muy_corta: 'La contraseña debe tener al menos 8 caracteres',
+    usuario_ya_existe: 'Ese nombre de usuario ya existe',
+    no_autorizado: 'No tienes permiso para esta acción',
+    token_invalido: 'Tu sesión expiró, vuelve a iniciar sesión',
+    usuario_no_encontrado: 'Usuario no encontrado',
+    body_invalido: 'Solicitud inválida',
+    accion_no_soportada: 'Acción no soportada'
+  };
+  return map[code] || code || 'Error desconocido';
+}
+
+// ---------------------------------------------------------------
+// Utilidades
+// ---------------------------------------------------------------
+
+function escapeHtml_(s) {
+  return String(s == null ? '' : s)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+/** Mismo cuidado que fmtDatePdf_ en Código.gs: una fecha pura "YYYY-MM-DD"
+ *  (ej. sample_date de un <input type="date">, sin componente de hora) se
+ *  construye con new Date(año, mes-1, día) — en el timezone local del
+ *  navegador, no UTC — porque new Date("2026-08-20") interpreta esa cadena
+ *  como medianoche UTC y se corre un día atrás al mostrarla en un huso
+ *  detrás de UTC (Bogotá, UTC-5). Un ISO completo con hora (created_at) o
+ *  un Date real siguen su camino normal, sin este caso especial. Bug real
+ *  encontrado al construir el modal de detalle de prueba — hasta ahora
+ *  fmtDate_ nunca había recibido una fecha pura, solo timestamps
+ *  completos, así que nadie lo había notado. */
+function fmtDate_(iso) {
+  if (!iso) return '—';
+  var d;
+  if (typeof iso === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(iso)) {
+    var parts = iso.split('-');
+    d = new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2]));
+  } else {
+    d = new Date(iso);
+  }
+  return isNaN(d.getTime()) ? iso : d.toLocaleDateString('es-CO', { year: 'numeric', month: 'short', day: 'numeric' });
+}
+
+/** Réplica de numOrDash_ en Código.gs — mismo criterio para mostrar datos
+ *  crudos de una prueba en el modal de detalle que en el PDF: un número
+ *  real se muestra tal cual, cualquier otra cosa (null/undefined/NaN) es "—". */
+function numOrDash_(v) {
+  return (typeof v === 'number' && !isNaN(v)) ? v : '—';
+}
+
+/** Mismo mapeo de severidad que verdictPillClass_, pero como modificador de
+ *  `.verdict-banner` en vez de `.pill` — reusado por el modal de detalle de
+ *  prueba para los 4 tipos. */
+function verdictBannerClass_(verdict) {
+  var cls = verdictPillClass_(verdict);
+  return 'verdict-banner' + (cls !== 'neutral' ? ' ' + cls : '');
+}
+
+function verdictPillClass_(verdict) {
+  if ((verdict && verdict.indexOf('APROBADO') === 0) || verdict === 'No contaminado') return 'success';
+  if (verdict === 'RECHAZADO' || verdict === 'REQUIERE REGENERACIÓN / CAMBIO' || (verdict && verdict.indexOf('Contaminado') === 0)) return 'danger';
+  if (verdict === 'OBSERVADO' || verdict === 'REQUIERE TERMOVACÍO' || verdict === 'PENDIENTE') return 'warning';
+  return 'neutral'; // incluye 'REGISTRADO' (solo DGA, sin veredicto propio) y 'Sin datos'
+}
+
+/** Flujo de certificación (2026-09-05) — Borrador/Certificada/Rechazada,
+ *  ver certifyTest_/rejectTest_ en Código.gs. */
+function estadoCertificacionPillClass_(estado) {
+  if (estado === 'Certificada') return 'success';
+  if (estado === 'Rechazada') return 'danger';
+  return 'warning'; // Borrador
+}
+
+function setStatus_(el, message, ok, isError) {
+  if (!el) return;
+  el.hidden = !message;
+  el.textContent = message || '';
+  el.className = 'status-line' + (isError ? ' error' : (ok ? ' ok' : ''));
+}
+
+/** Aviso no bloqueante (patrón local-first): informa el resultado de un guardado
+ *  en segundo plano sin interrumpir al técnico. Se retira solo, sin botón de cerrar. */
+function showToast_(message, type, duration) {
+  var stack = document.getElementById('toastStack');
+  if (!stack) {
+    stack = document.createElement('div');
+    stack.id = 'toastStack';
+    stack.className = 'toast-stack';
+    document.body.appendChild(stack);
+  }
+  var toast = document.createElement('div');
+  toast.className = 'toast ' + (type || 'success');
+  toast.textContent = message;
+  stack.appendChild(toast);
+  requestAnimationFrame(function () { toast.classList.add('show'); });
+  var ms = duration || (type === 'error' ? 5000 : 2800);
+  setTimeout(function () {
+    toast.classList.remove('show');
+    setTimeout(function () { toast.remove(); }, 300);
+  }, ms);
+}
+
+/** Distingue un fallo de red/conexión de un error de validación del servidor,
+ *  y deja explícito que las lecturas ingresadas NO se perdieron (se puede reintentar). */
+function formatNetworkAwareError_(err) {
+  if (err && err.status === 0) {
+    return '⚠ Sin conexión con el servidor. Tus datos NO se perdieron: revisa la señal y presiona el botón de nuevo para reintentar. (' + err.message + ')';
+  }
+  return err ? err.message : 'Error desconocido';
+}
+
+/** Persistencia de borrador en localStorage: protege las lecturas de campo ante
+ *  pérdida de conexión, recarga accidental o cierre de pestaña durante una visita. */
+function saveDraft_(key, data) {
+  try { localStorage.setItem(key, JSON.stringify(data)); } catch (e) { /* almacenamiento no disponible; se ignora */ }
+}
+function loadDraft_(key) {
+  try { var v = localStorage.getItem(key); return v ? JSON.parse(v) : null; } catch (e) { return null; }
+}
+function clearDraft_(key) {
+  try { localStorage.removeItem(key); } catch (e) { /* almacenamiento no disponible; se ignora */ }
+}
+
+/** Persistencia de sesión en `sessionStorage` (NO `localStorage`): sobrevive a
+ *  un refresh de página pero muere al cerrar el navegador/pestaña — a
+ *  diferencia del caché de listas, esto SÍ debe tener vida corta. */
+function saveSession_() {
+  try {
+    sessionStorage.setItem('ah_session', JSON.stringify({
+      token: state.token, username: state.username, role: state.role, allowedApps: state.allowedApps
+    }));
+  } catch (e) { /* almacenamiento no disponible; se ignora */ }
+}
+function loadSession_() {
+  try { var v = sessionStorage.getItem('ah_session'); return v ? JSON.parse(v) : null; } catch (e) { return null; }
+}
+function clearSession_() {
+  try { sessionStorage.removeItem('ah_session'); } catch (e) { /* almacenamiento no disponible; se ignora */ }
+}
+
+// ---------------------------------------------------------------
+// Navegación entre vistas
+// ---------------------------------------------------------------
+
+function showView(name) {
+  // Requisitos de datos: Equipos exige un Cliente/Proyecto activo; las pruebas
+  // exigen un equipo activo. En vez de bloquear con un alert() y redirigir a
+  // otra pantalla, se pide el dato que falta en un modal y se continúa aquí
+  // mismo apenas se resuelve.
+  if (viewNeedsSite_(name) && !state.currentSiteId) {
+    openContextModal_('site', name);
+    return;
+  }
+  if (viewNeedsTransformer_(name) && !state.currentTransformer) {
+    openContextModal_(state.currentSiteId ? 'equipment' : 'site', name);
+    return;
+  }
+
+  var isFullscreen = name === 'login' || name === 'suspended' || name === 'change-password';
+  document.getElementById('app-shell').style.display = isFullscreen ? 'none' : 'grid';
+  document.getElementById('screen-login').hidden = name !== 'login';
+  document.getElementById('screen-suspended').hidden = name !== 'suspended';
+  document.getElementById('screen-change-password').hidden = name !== 'change-password';
+
+  if (name === 'login') {
+    state.token = null;
+    state.username = null;
+    state.role = null;
+    state.currentSiteId = null;
+    state.currentSite = null;
+    state.currentTransformer = null;
+    clearSession_();
+    removeAdminNavAndPanel();
+    removeRestrictedModuleNav_();
+  }
+
+  ['sites', 'dashboard', 'detail', 'ttr-form', 'winding-form', 'oil-form', 'insulation-form', 'calibrations', 'documents', 'commercial', 'general-dashboard', 'admin'].forEach(function (v) {
+    var el = document.getElementById('view-' + v);
+    if (el) el.hidden = (name !== v);
+  });
+
+  document.querySelectorAll('.nav-item[data-view], .bottom-nav-item[data-view]').forEach(function (el) {
+    el.classList.toggle('active', el.dataset.view === name);
+  });
+  closeActionSheet_('testActionSheet');
+  closeActionSheet_('moreActionSheet');
+  window.scrollTo(0, 0);
+
+  if (name === 'ttr-form') { renderTtrFormContext(); renderMatrixRows(); renderTapChips(); renderPhaseEntries(); refreshTtr(true); loadInstrumentCatalogForTestForms_(); }
+  if (name === 'winding-form') { renderWindingFormContext(); refreshWinding(); loadInstrumentCatalogForTestForms_(); }
+  if (name === 'oil-form') { renderOilFormContext(); refreshOil(); }
+  if (name === 'insulation-form') { renderInsulationFormContext(); refreshInsulation(); loadInstrumentCatalogForTestForms_(); }
+  if (name === 'documents') { renderDocumentsView_(); }
+  if (name === 'calibrations') { renderCalibrationsView_(); }
+  if (name === 'admin') { loadAdminUsersAndRender_(); }
+}
+
+function viewNeedsSite_(name) {
+  return name === 'dashboard';
+}
+function viewNeedsTransformer_(name) {
+  return name === 'ttr-form' || name === 'winding-form' || name === 'oil-form' || name === 'insulation-form';
+}
+
+// ---------------------------------------------------------------
+// Modal de contexto: pide Cliente/Proyecto y/o Equipo cuando faltan,
+// sin sacar al técnico de donde estaba (reemplaza el redirect a una
+// pantalla separada).
+// ---------------------------------------------------------------
+
+function openContextModal_(mode, targetView) {
+  closeActionSheet_('testActionSheet');
+  closeActionSheet_('moreActionSheet');
+  state.pendingContextTarget = targetView;
+  document.getElementById('contextModalTitle').textContent =
+    mode === 'site' ? 'Selecciona Cliente / Proyecto' : 'Selecciona el equipo';
+  var body = document.getElementById('contextModalBody');
+  document.getElementById('contextModal').classList.add('open');
+  document.getElementById('contextModalBackdrop').classList.add('open');
+
+  var trfCacheKey = 'ah_cache_transformers_' + state.currentSiteId;
+  var cached = mode === 'site' ? loadDraft_('ah_cache_sites') : loadDraft_(trfCacheKey);
+  if (cached) {
+    if (mode === 'site') { state.sites = cached; renderContextSiteBody_(); }
+    else { state.transformers = cached; renderContextEquipmentBody_(); }
+  } else {
+    body.innerHTML = '<div class="empty-note">Cargando…</div>';
+  }
+
+  var loader = mode === 'site'
+    ? callApi('listSites', 'GET', {}).then(function (sites) {
+        state.sites = sites || [];
+        saveDraft_('ah_cache_sites', state.sites);
+        renderContextSiteBody_();
+      })
+    : callApi('listTransformers', 'GET', { site_id: state.currentSiteId }).then(function (transformers) {
+        state.transformers = transformers || [];
+        saveDraft_(trfCacheKey, state.transformers);
+        renderContextEquipmentBody_();
+      });
+
+  loader.catch(function (err) {
+    if (err.status !== 402 && err.status !== 403 && !cached) {
+      body.innerHTML = '<div class="empty-note">' + formatNetworkAwareError_(err) + '</div>';
+    }
+  });
+}
+
+function closeContextModal_() {
+  document.getElementById('contextModal').classList.remove('open');
+  document.getElementById('contextModalBackdrop').classList.remove('open');
+  state.pendingContextTarget = null;
+}
+
+function renderContextSiteBody_() {
+  var body = document.getElementById('contextModalBody');
+  var listHtml = state.sites.map(function (s) {
+    return '<button type="button" class="modal-list-item" onclick="selectContextSite_(\'' + s.id + '\')">' +
+      '<strong>' + escapeHtml_(s.client_name) + '</strong><span>' + escapeHtml_(s.project_name) + '</span></button>';
+  }).join('');
+
+  body.innerHTML =
+    '<div class="field"><label>Cliente</label><input class="mono" id="ctxSiteClient" placeholder="Nombre del cliente"></div>' +
+    '<div class="field"><label>Proyecto / Subestación</label><input class="mono" id="ctxSiteProject" placeholder="Sede, planta o proyecto"></div>' +
+    '<button class="btn primary" style="width:100%; margin-top:6px;" id="ctxSiteCreateBtn">Crear y continuar</button>' +
+    '<span class="status-line" id="ctxSiteStatus" hidden></span>' +
+    (state.sites.length ? '<div class="modal-divider">o selecciona uno existente</div><div class="modal-list">' + listHtml + '</div>' : '');
+
+  document.getElementById('ctxSiteCreateBtn').addEventListener('click', handleContextCreateSite_);
+}
+
+function handleContextCreateSite_() {
+  var client = document.getElementById('ctxSiteClient').value.trim();
+  var project = document.getElementById('ctxSiteProject').value.trim();
+  var statusEl = document.getElementById('ctxSiteStatus');
+  if (!client || !project) { setStatus_(statusEl, 'Cliente y proyecto son obligatorios', false, true); return; }
+  setStatus_(statusEl, 'Creando…', false);
+  callApi('createSite', 'POST', { client_name: client, project_name: project, address: '' })
+    .then(function (data) {
+      return callApi('listSites', 'GET', {}).then(function (sites) {
+        state.sites = sites || [];
+        saveDraft_('ah_cache_sites', state.sites);
+        selectContextSite_(data.id);
+      });
+    })
+    .catch(function (err) {
+      if (err.status !== 402 && err.status !== 403) setStatus_(statusEl, formatNetworkAwareError_(err), false, true);
+    });
+}
+
+function selectContextSite_(id) {
+  var site = state.sites.filter(function (s) { return s.id === id; })[0];
+  if (!site) return;
+  state.currentSiteId = id;
+  state.currentSite = site;
+  var target = state.pendingContextTarget;
+  if (viewNeedsTransformer_(target) && !state.currentTransformer) {
+    openContextModal_('equipment', target);
+  } else {
+    closeContextModal_();
+    showView(target || 'dashboard');
+  }
+}
+
+function renderContextEquipmentBody_() {
+  var body = document.getElementById('contextModalBody');
+  var listHtml = state.transformers.map(function (t) {
+    return '<button type="button" class="modal-list-item" onclick="selectContextTransformer_(\'' + t.id + '\')">' +
+      '<strong>' + escapeHtml_(t.serial_number) + '</strong><span>' + escapeHtml_(t.manufacturer || '—') + '</span></button>';
+  }).join('');
+
+  body.innerHTML =
+    '<div class="field"><label>Número de serie</label><input class="mono" id="ctxTrfSerial" placeholder="Como aparece en la placa"></div>' +
+    '<div class="field"><label>Fases</label><select id="ctxTrfPhase"><option value="TRIFASICO">Trifásico</option><option value="MONOFASICO">Monofásico</option></select></div>' +
+    '<button class="btn primary" style="width:100%; margin-top:6px;" id="ctxTrfCreateBtn">Crear y continuar</button>' +
+    '<span class="status-line" id="ctxTrfStatus" hidden></span>' +
+    '<div class="field-note" style="margin-top:2px;">Puedes completar el resto de los datos de placa luego, desde Equipos.</div>' +
+    (state.transformers.length ? '<div class="modal-divider">o selecciona uno existente</div><div class="modal-list">' + listHtml + '</div>' : '');
+
+  document.getElementById('ctxTrfCreateBtn').addEventListener('click', handleContextCreateTransformer_);
+}
+
+function handleContextCreateTransformer_() {
+  var serial = document.getElementById('ctxTrfSerial').value.trim();
+  var phase = document.getElementById('ctxTrfPhase').value;
+  var statusEl = document.getElementById('ctxTrfStatus');
+  if (!serial) { setStatus_(statusEl, 'El número de serie es obligatorio', false, true); return; }
+  setStatus_(statusEl, 'Verificando número de serie…', false);
+
+  checkSerialExists_(serial)
+    .then(function (existing) {
+      if (existing && existing.site_id === state.currentSiteId) {
+        setStatus_(statusEl, 'Este equipo ya existe — abriéndolo…', true);
+        selectContextTransformer_(existing.id);
+        return Promise.reject({ __handled: true });
+      }
+      if (existing) {
+        return resolveSiteLabel_(existing.site_id).then(function (label) {
+          setStatus_(statusEl, 'Ese número de serie ya está registrado en ' + label + '. No se puede duplicar.', false, true);
+          return Promise.reject({ __handled: true });
+        });
+      }
+      setStatus_(statusEl, 'Creando…', false);
+      return callApi('createTransformer', 'POST', {
+        site_id: state.currentSiteId,
+        serial_number: serial,
+        phase_type: phase,
+        tap_config: { nominalVoltage: 0, stepPercentage: 2.5, numPositions: 5, neutralPosition: 3, positions: buildDefaultTapPositions_(0) }
+      });
+    })
+    .then(function (data) {
+      return callApi('listTransformers', 'GET', { site_id: state.currentSiteId }).then(function (transformers) {
+        state.transformers = transformers || [];
+        saveDraft_('ah_cache_transformers_' + state.currentSiteId, state.transformers);
+        selectContextTransformer_(data.id);
+      });
+    })
+    .catch(function (err) {
+      if (err && err.__handled) return;
+      if (!err || (err.status !== 402 && err.status !== 403)) setStatus_(statusEl, formatNetworkAwareError_(err || {}), false, true);
+    });
+}
+
+function selectContextTransformer_(id) {
+  var target = state.pendingContextTarget;
+  closeContextModal_();
+  openTransformer(id).then(function () {
+    if (target && target !== 'detail' && target !== 'dashboard') showView(target);
+  });
+}
+
+// ---------------------------------------------------------------
+// Login real contra autenticación propia + flujo DebeCambiar
+// ---------------------------------------------------------------
+
+// ---------------------------------------------------------------
+// Nombre del operador — trazabilidad de quién digita cada prueba cuando
+// varios técnicos comparten una misma cuenta de autenticación propia. Vive en
+// localStorage (por celular/navegador, no por sesión de login): una vez
+// diligenciado, sobrevive a cerrar sesión y volver a entrar. Viaja con cada
+// envío de prueba como operador_nombre, aparte de tested_by (que sigue
+// siendo el usuario de la cuenta) — se muestran juntos, nunca uno reemplaza
+// al otro (ver CLAUDE.md).
+// ---------------------------------------------------------------
+
+function getOperatorName_() {
+  try { return localStorage.getItem('ah_operator_name') || ''; } catch (e) { return ''; }
+}
+
+function ensureOperatorName_() {
+  if (getOperatorName_()) return;
+  document.getElementById('operatorNameModal').classList.add('open');
+  document.getElementById('operatorNameModalBackdrop').classList.add('open');
+}
+
+function handleOperatorNameSubmit_(e) {
+  e.preventDefault();
+  var name = document.getElementById('operatorNameInput').value.trim();
+  if (!name) return;
+  try { localStorage.setItem('ah_operator_name', name); } catch (err) { /* ignora si el navegador bloquea localStorage */ }
+  document.getElementById('operatorNameModal').classList.remove('open');
+  document.getElementById('operatorNameModalBackdrop').classList.remove('open');
+}
+
+function handleLoginSubmit(e) {
+  e.preventDefault();
+  var usuario = document.getElementById('loginUsuario').value.trim();
+  var password = document.getElementById('loginPassword').value;
+  if (!usuario || !password) return;
+
+  var btn = document.getElementById('loginSubmitBtn');
+  var errEl = document.getElementById('loginError');
+  btn.disabled = true;
+  setStatus_(errEl, '', false);
+
+  callAuthApi('login', { usuario: usuario, password: password })
+    .then(function (json) {
+      if (!json.ok) {
+        setStatus_(errEl, mapAuthError_(json.error), false, true);
+        return;
+      }
+
+      state.token = json.token;
+      state.username = usuario;
+      state.role = json.role;
+      state.allowedApps = json.allowedApps || [];
+
+      document.getElementById('sidebarUserName').textContent = state.username;
+      document.getElementById('sidebarRole').textContent = state.role;
+      document.getElementById('dashboardTenantLabel').textContent = state.username + ' · ' + state.role;
+
+      if (json.debeCambiar) {
+        state.pendingOldUsuario = usuario;
+        state.pendingOldPassword = password;
+        showView('change-password');
+        return;
+      }
+
+      saveSession_();
+      renderAdminNavAndPanel();
+      renderRestrictedModuleNav_();
+      ensureOperatorName_();
+      return startApp_();
+    })
+    .catch(function (err) {
+      setStatus_(errEl, 'No se pudo contactar el servicio de autenticación: ' + err.message, false, true);
+    })
+    .then(function () { btn.disabled = false; });
+}
+
+// ---------------------------------------------------------------
+// Cliente / Proyecto (Sitios)
+// ---------------------------------------------------------------
+
+/** Caché-luego-red: si hay datos guardados de una visita anterior los muestra
+ *  de inmediato (sensación instantánea), y siempre refresca contra el backend
+ *  en segundo plano para no quedarse con datos desactualizados. */
+function loadSitesAndShow_() {
+  var cached = loadDraft_('ah_cache_sites');
+  if (cached) { state.sites = cached; renderSites(); }
+  showView('sites');
+
+  return callApi('listSites', 'GET', {})
+    .then(function (sites) {
+      state.sites = sites || [];
+      saveDraft_('ah_cache_sites', state.sites);
+      renderSites();
+    })
+    .catch(function (err) {
+      if (err.status === 402 || err.status === 403) return; // ya se mostró la pantalla correspondiente
+      if (!cached) alert('No se pudieron cargar los clientes/proyectos: ' + err.message);
+    });
+}
+
+function renderSites() {
+  var tbody = document.getElementById('sitesRows');
+  var chip = document.getElementById('sitesTenantChip');
+  if (chip) chip.textContent = state.username + ' · ' + state.role;
+  if (!tbody) return;
+
+  if (state.sites.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="6" class="empty-note">No hay clientes/proyectos todavía. Crea el primero arriba para empezar.</td></tr>';
+    return;
+  }
+
+  tbody.innerHTML = state.sites.map(function (s) {
+    var isNew = String(s.id).indexOf('tmp_') === 0;
+    var actionsCell;
+    if (s._pending) {
+      actionsCell = '<span class="pill neutral">Sincronizando&hellip;</span>';
+    } else if (s._error) {
+      actionsCell = '<button type="button" class="pill danger pill-btn" title="' + escapeHtml_(s._errorMessage || 'Reintentar') + '" onclick="event.stopPropagation(); retryPendingSite_(\'' + s.id + '\')">Pendiente &middot; reintentar</button>';
+    } else {
+      var editBtn = '<button type="button" class="btn" style="min-height:36px; padding:4px 10px;" title="Editar" onclick="event.stopPropagation(); openEditSiteModal_(\'' + s.id + '\')">Editar</button>';
+      var deleteBtn = state.role === 'Administrador'
+        ? '<button type="button" class="matrix-remove" title="Eliminar" onclick="event.stopPropagation(); handleDeleteSite_(\'' + s.id + '\')">&times;</button>'
+        : '';
+      actionsCell = editBtn + deleteBtn;
+    }
+    var rowOpen = (isNew || s._pending) ? '<tr>' : '<tr class="rowlink" onclick="selectSite(\'' + s.id + '\')">';
+    return rowOpen +
+      '<td>' + escapeHtml_(s.client_name) + '</td>' +
+      '<td>' + escapeHtml_(s.project_name) + '</td>' +
+      '<td>' + escapeHtml_(s.ciudad || '—') + '</td>' +
+      '<td class="mono">' + escapeHtml_(s.nit || '—') + '</td>' +
+      '<td>' + escapeHtml_(s.address || '—') + '</td>' +
+      '<td style="display:flex; align-items:center; justify-content:flex-end; gap:8px;">' + actionsCell + '</td>' +
+      '</tr>';
+  }).join('');
+}
+
+/** Algoritmo estándar DIAN de dígito de verificación (módulo 11, pesos fijos por posición) —
+ *  debe replicar EXACTAMENTE calcularDigitoVerificacionNit_ en Código.gs. */
+function calcularDigitoVerificacionNit_(nitBase) {
+  var pesos = [3, 7, 13, 17, 19, 23, 29, 37, 41, 43, 47, 53, 59, 67, 71];
+  var digits = String(nitBase).split('').reverse();
+  var suma = 0;
+  for (var i = 0; i < digits.length; i++) {
+    suma += Number(digits[i]) * (pesos[i] || 0);
+  }
+  var residuo = suma % 11;
+  return (residuo === 0 || residuo === 1) ? residuo : (11 - residuo);
+}
+
+function normalizeNit_(raw) {
+  if (!raw) return { ok: true, value: '' };
+  var cleaned = String(raw).replace(/[.\s]/g, '');
+  var match = cleaned.match(/^(\d+)(?:-(\d))?$/);
+  if (!match) return { ok: false, message: 'NIT inválido: solo números (y opcionalmente "-" con el dígito de verificación)' };
+  var base = match[1];
+  var providedDv = match[2];
+  var computedDv = calcularDigitoVerificacionNit_(base);
+  if (providedDv !== undefined && Number(providedDv) !== computedDv) {
+    return { ok: false, message: 'El DV no coincide: para ' + base + ' debería ser -' + computedDv };
+  }
+  return { ok: true, value: base + '-' + computedDv };
+}
+
+/** Vista previa en vivo del dígito de verificación mientras el técnico escribe el NIT. */
+function updateNitPreview_(inputEl, hintElId) {
+  var hint = document.getElementById(hintElId);
+  if (!hint) return;
+  var result = normalizeNit_(inputEl.value);
+  if (!inputEl.value) { hint.textContent = ''; return; }
+  hint.textContent = result.ok ? ('Se guardará como ' + result.value) : result.message;
+  hint.style.color = result.ok ? 'var(--success-text)' : 'var(--danger)';
+}
+
+function openEditSiteModal_(id) {
+  var site = state.sites.filter(function (s) { return s.id === id; })[0];
+  if (!site) return;
+  document.getElementById('editSiteForm').dataset.siteId = id;
+  document.getElementById('editSiteClient').value = site.client_name || '';
+  document.getElementById('editSiteProject').value = site.project_name || '';
+  document.getElementById('editSiteAddress').value = site.address || '';
+  document.getElementById('editSiteNit').value = site.nit || '';
+  document.getElementById('editSiteCiudad').value = site.ciudad || '';
+  setStatus_(document.getElementById('editSiteStatus'), '', false);
+  document.getElementById('editSiteNitHint').textContent = '';
+  document.getElementById('editSiteModal').classList.add('open');
+  document.getElementById('editSiteModalBackdrop').classList.add('open');
+}
+
+function closeEditSiteModal_() {
+  document.getElementById('editSiteModal').classList.remove('open');
+  document.getElementById('editSiteModalBackdrop').classList.remove('open');
+}
+
+function handleEditSiteSubmit(e) {
+  e.preventDefault();
+  var id = document.getElementById('editSiteForm').dataset.siteId;
+  var statusEl = document.getElementById('editSiteStatus');
+  var nitResult = normalizeNit_(document.getElementById('editSiteNit').value.trim());
+  if (!nitResult.ok) { setStatus_(statusEl, nitResult.message, false, true); return; }
+  setStatus_(statusEl, '', false);
+
+  var payload = {
+    id: id,
+    client_name: document.getElementById('editSiteClient').value.trim(),
+    project_name: document.getElementById('editSiteProject').value.trim(),
+    address: document.getElementById('editSiteAddress').value.trim(),
+    nit: nitResult.value,
+    ciudad: document.getElementById('editSiteCiudad').value.trim()
+  };
+
+  // Local-first: se aplica el cambio en la fila ya mismo; el POST real corre en segundo plano.
+  var rec = state.sites.filter(function (s) { return s.id === id; })[0];
+  if (rec) {
+    Object.assign(rec, payload);
+    rec._pending = true; rec._error = false; rec._errorMessage = '';
+    saveDraft_('ah_cache_sites', state.sites);
+    renderSites();
+  }
+  closeEditSiteModal_();
+
+  callApi('updateSite', 'POST', payload)
+    .then(function () { return callApi('listSites', 'GET', {}); })
+    .then(function (sites) {
+      state.sites = sites || [];
+      saveDraft_('ah_cache_sites', state.sites);
+      renderSites();
+      showToast_('Cliente/Proyecto actualizado', 'success');
+    })
+    .catch(function (err) {
+      if (err.status === 402 || err.status === 403) return;
+      var r = state.sites.filter(function (s) { return s.id === id; })[0];
+      if (r) { r._pending = false; r._error = true; r._errorMessage = formatNetworkAwareError_(err); r._retryAction = 'updateSite'; r._retryPayload = payload; }
+      saveDraft_('ah_cache_sites', state.sites);
+      renderSites();
+      showToast_('No se pudo guardar el cambio. Quedó pendiente de sincronizar.', 'error');
+    });
+}
+
+/** Solo Administrador (el backend también lo exige). Se rechaza si el sitio aún tiene equipos. */
+function handleDeleteSite_(id) {
+  var site = state.sites.filter(function (s) { return s.id === id; })[0];
+  if (!site) return;
+  if (!confirm('¿Eliminar "' + site.client_name + ' · ' + site.project_name + '"? Esta acción no se puede deshacer.')) return;
+  callApi('deleteSite', 'POST', { id: id })
+    .then(function () {
+      clearDraft_('ah_cache_sites');
+      return loadSitesAndShow_();
+    })
+    .catch(function (err) {
+      if (err.status === 402 || err.status === 403) return;
+      alert('No se pudo eliminar: ' + err.message);
+    });
+}
+
+function selectSite(id) {
+  var site = state.sites.filter(function (s) { return s.id === id; })[0];
+  if (!site) return;
+  state.currentSiteId = id;
+  state.currentSite = site;
+  var subtitle = document.getElementById('dashboardSiteSubtitle');
+  if (subtitle) subtitle.textContent = site.client_name + ' · ' + site.project_name;
+  loadDashboardAndShow_();
+}
+
+function handleCreateSiteSubmit(e) {
+  e.preventDefault();
+  var clientName = document.getElementById('newSiteClient').value.trim();
+  var projectName = document.getElementById('newSiteProject').value.trim();
+  var address = document.getElementById('newSiteAddress').value.trim();
+  var ciudad = document.getElementById('newSiteCiudad').value.trim();
+  if (!clientName || !projectName) return;
+
+  var status = document.getElementById('createSiteStatus');
+  var nitResult = normalizeNit_(document.getElementById('newSiteNit').value.trim());
+  if (!nitResult.ok) { setStatus_(status, nitResult.message, false, true); return; }
+  setStatus_(status, '', false);
+
+  // Local-first: la fila aparece de inmediato con un id temporal; el POST real
+  // corre en segundo plano y un toast informa el resultado sin bloquear la UI.
+  var payload = { client_name: clientName, project_name: projectName, address: address, nit: nitResult.value, ciudad: ciudad };
+  var tempId = 'tmp_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
+  state.sites.push(Object.assign({ id: tempId, created_at: new Date().toISOString(), _pending: true }, payload));
+  saveDraft_('ah_cache_sites', state.sites);
+  renderSites();
+  document.getElementById('createSiteForm').reset();
+
+  callApi('createSite', 'POST', payload)
+    .then(function () { return callApi('listSites', 'GET', {}); })
+    .then(function (sites) {
+      state.sites = sites || [];
+      saveDraft_('ah_cache_sites', state.sites);
+      renderSites();
+      showToast_('Cliente/Proyecto guardado correctamente', 'success');
+    })
+    .catch(function (err) {
+      if (err.status === 402 || err.status === 403) {
+        state.sites = state.sites.filter(function (s) { return s.id !== tempId; });
+        saveDraft_('ah_cache_sites', state.sites);
+        renderSites();
+        return;
+      }
+      var rec = state.sites.filter(function (s) { return s.id === tempId; })[0];
+      if (rec) { rec._pending = false; rec._error = true; rec._errorMessage = formatNetworkAwareError_(err); rec._retryAction = 'createSite'; rec._retryPayload = payload; }
+      saveDraft_('ah_cache_sites', state.sites);
+      renderSites();
+      showToast_('No se pudo guardar "' + clientName + '". Quedó pendiente de sincronizar.', 'error');
+    });
+}
+
+/** Reintenta el guardado en segundo plano de un Sitio marcado como pendiente/error
+ *  (creación con id temporal, o edición sobre un id real) sin pedir datos de nuevo. */
+function retryPendingSite_(id) {
+  var rec = state.sites.filter(function (s) { return s.id === id; })[0];
+  if (!rec || !rec._retryAction) return;
+  rec._pending = true; rec._error = false; rec._errorMessage = '';
+  renderSites();
+
+  var action = rec._retryAction;
+  var payload = rec._retryPayload;
+
+  callApi(action, 'POST', payload)
+    .then(function () { return callApi('listSites', 'GET', {}); })
+    .then(function (sites) {
+      state.sites = sites || [];
+      saveDraft_('ah_cache_sites', state.sites);
+      renderSites();
+      showToast_('Cliente/Proyecto sincronizado', 'success');
+    })
+    .catch(function (err) {
+      if (err.status === 402 || err.status === 403) return;
+      var r = state.sites.filter(function (s) { return s.id === id; })[0];
+      if (r) { r._pending = false; r._error = true; r._errorMessage = formatNetworkAwareError_(err); }
+      saveDraft_('ah_cache_sites', state.sites);
+      renderSites();
+      showToast_('Sigue sin poder sincronizarse. ' + formatNetworkAwareError_(err), 'error');
+    });
+}
+
+function loadDashboardAndShow_() {
+  if (!state.currentSiteId) return showView('sites');
+
+  var cacheKey = 'ah_cache_transformers_' + state.currentSiteId;
+  var cached = loadDraft_(cacheKey);
+  if (cached) { state.transformers = cached; renderDashboard(); }
+  showView('dashboard');
+
+  return callApi('listTransformers', 'GET', { site_id: state.currentSiteId })
+    .then(function (transformers) {
+      state.transformers = transformers || [];
+      saveDraft_(cacheKey, state.transformers);
+      renderDashboard();
+    })
+    .catch(function (err) {
+      if (err.status === 402 || err.status === 403) return; // ya se mostró la pantalla correspondiente
+      if (!cached) alert('No se pudieron cargar los transformadores: ' + err.message);
+    });
+}
+
+/** Lee un <input type=file> como base64 (sin el prefijo data:...;base64,) para enviarlo al backend. */
+function readFileAsBase64_(fileInput) {
+  var file = fileInput.files && fileInput.files[0];
+  if (!file) return Promise.resolve(null);
+  return new Promise(function (resolve, reject) {
+    var reader = new FileReader();
+    reader.onload = function () {
+      var result = reader.result;
+      var base64 = result.substring(result.indexOf(',') + 1);
+      resolve({ base64: base64, mimeType: file.type || 'application/octet-stream' });
+    };
+    reader.onerror = function () { reject(new Error('No se pudo leer el archivo')); };
+    reader.readAsDataURL(file);
+  });
+}
+
+/** Un transformador es un activo físico único: si el número de serie ya está
+ *  registrado, nunca debe crearse un duplicado — hay que reabrir el existente. */
+function checkSerialExists_(serial) {
+  if (!serial) return Promise.resolve(null);
+  return callApi('listTransformers', 'GET', { serial_number: serial })
+    .then(function (matches) { return (matches && matches[0]) || null; });
+}
+
+function resolveSiteLabel_(siteId) {
+  var cached = state.sites.filter(function (s) { return s.id === siteId; })[0];
+  if (cached) return Promise.resolve(cached.client_name + ' · ' + cached.project_name);
+  return callApi('listSites', 'GET', {}).then(function (sites) {
+    state.sites = sites || [];
+    var found = state.sites.filter(function (s) { return s.id === siteId; })[0];
+    return found ? (found.client_name + ' · ' + found.project_name) : 'otro cliente/proyecto';
+  });
+}
+
+function handleCreateTransformerSubmit(e) {
+  e.preventDefault();
+  if (!state.currentSiteId) { alert('Selecciona primero un Cliente/Proyecto.'); return; }
+
+  var serial = document.getElementById('newTrfSerial').value.trim();
+  var manufacturer = document.getElementById('newTrfManufacturer').value.trim();
+  var phaseType = document.getElementById('newTrfPhaseType').value;
+  var vectorGroup = document.getElementById('newTrfVectorGroup').value.trim() || null;
+  var hv = parseDecimal_(document.getElementById('newTrfHv').value);
+  var lv = parseDecimal_(document.getElementById('newTrfLv').value);
+  var year = document.getElementById('newTrfYear').value.trim();
+  var power = parseDecimal_(document.getElementById('newTrfPower').value);
+  var cooling = document.getElementById('newTrfCooling').value || null;
+  var impedance = parseDecimal_(document.getElementById('newTrfImpedance').value);
+  var oilVolume = parseDecimal_(document.getElementById('newTrfOilVolume').value);
+  var insulation = document.getElementById('newTrfInsulation').value.trim() || null;
+  var atMaterial = document.getElementById('newTrfMaterialAt').value || null;
+  var btMaterial = document.getElementById('newTrfMaterialBt').value || null;
+  var tapPositionsRaw = document.getElementById('newTrfTapPositions').value.trim();
+  var tapPositionsCount = tapPositionsRaw ? parseInt(tapPositionsRaw, 10) : null;
+  if (tapPositionsCount !== null && (isNaN(tapPositionsCount) || tapPositionsCount < 1)) tapPositionsCount = null;
+  var effectiveTapCount = tapPositionsCount || 5;
+  var posTapNominalRaw = document.getElementById('newTrfPosTapNominal').value.trim();
+  var posTapNominal = posTapNominalRaw ? parseInt(posTapNominalRaw, 10) : null;
+  var posActualTapRaw = document.getElementById('newTrfPosActualTap').value.trim();
+  var posActualTap = posActualTapRaw ? parseInt(posActualTapRaw, 10) : null;
+  var status = document.getElementById('createTransformerStatus');
+  if (posTapNominalRaw && (isNaN(posTapNominal) || posTapNominal < 1 || posTapNominal > effectiveTapCount)) {
+    setStatus_(status, 'Posición del TAP nominal debe ser un número entre 1 y ' + effectiveTapCount, false, true);
+    return;
+  }
+  if (posActualTapRaw && (isNaN(posActualTap) || posActualTap < 1 || posActualTap > effectiveTapCount)) {
+    setStatus_(status, 'Posición actual del conmutador debe ser un número entre 1 y ' + effectiveTapCount, false, true);
+    return;
+  }
+  var btn = document.getElementById('createTransformerBtn');
+  var siteId = state.currentSiteId;
+  setStatus_(status, '', false);
+
+  var nominalForTaps = isNaN(hv) ? 0 : hv;
+  var payload = {
+    site_id: siteId,
+    serial_number: serial,
+    manufacturer: manufacturer,
+    phase_type: phaseType,
+    vector_group: vectorGroup,
+    hv_nominal_voltage: isNaN(hv) ? null : hv,
+    lv_nominal_voltage: isNaN(lv) ? null : lv,
+    manufacture_year: year || null,
+    rated_power_kva: isNaN(power) ? null : power,
+    cooling_type: cooling,
+    impedance_percent: isNaN(impedance) ? null : impedance,
+    volumen_aceite: isNaN(oilVolume) ? null : oilVolume,
+    insulation_type: insulation,
+    at_devanado_material: atMaterial,
+    bt_devanado_material: btMaterial,
+    numero_posiciones_tap: tapPositionsCount,
+    posicion_tap_nominal: posTapNominal,
+    posicion_actual_tap: posActualTap,
+    is_special_design: false,
+    ttr_ofertado: document.getElementById('newTrfTtrOfertado').checked,
+    resistencia_devanados_ofertado: document.getElementById('newTrfDevanadosOfertado').checked,
+    aislamiento_ofertado: document.getElementById('newTrfAislamientoOfertado').checked,
+    tap_config: {
+      nominalVoltage: nominalForTaps,
+      stepPercentage: 2.5,
+      numPositions: effectiveTapCount,
+      neutralPosition: posTapNominal || Math.ceil(effectiveTapCount / 2),
+      positions: buildDefaultTapPositions_(nominalForTaps, effectiveTapCount, posTapNominal)
+    }
+  };
+
+  // Local-first INMEDIATO (2026-10-01, caso real en campo: "se demora mucho
+  // en crear el equipo"). Antes, checkSerialExists_ (una llamada de red más,
+  // con la MISMA latencia que cualquier otra esta sesión — nunca fue
+  // realmente "rápida" pese al comentario original) bloqueaba la pantalla
+  // ANTES de mostrar nada. Ahora el equipo aparece de una vez en la lista;
+  // la verificación de duplicado y el POST real corren después, en segundo
+  // plano — si de verdad hay un duplicado (caso raro), se revierte la fila
+  // optimista y se avisa, en vez de hacer esperar a todo el mundo por eso.
+  var tempId = 'tmp_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
+  state.transformers.push(Object.assign({
+    id: tempId, updated_at: new Date().toISOString(), estado_equipo: 'Activo', _pending: true
+  }, payload));
+  saveDraft_('ah_cache_transformers_' + siteId, state.transformers);
+  renderDashboard();
+  // La foto se lee ANTES del reset(): reset() vacía el <input type=file> y la
+  // cadena asíncrona de abajo ya no encontraría el archivo (foto de placa perdida).
+  var platePhotoPromise = readFileAsBase64_(document.getElementById('newTrfPlatePhoto'));
+  platePhotoPromise.catch(function () { /* el error real se maneja cuando la cadena la consume */ });
+  document.getElementById('createTransformerForm').reset();
+
+  function revertOptimisticTrf_() {
+    state.transformers = state.transformers.filter(function (t) { return t.id !== tempId; });
+    saveDraft_('ah_cache_transformers_' + siteId, state.transformers);
+    if (state.currentSiteId === siteId) renderDashboard();
+  }
+
+  checkSerialExists_(serial)
+    .then(function (existing) {
+      if (existing && existing.site_id === state.currentSiteId) {
+        revertOptimisticTrf_();
+        showToast_('Este equipo ya existe — abriéndolo…', 'success');
+        return openTransformer(existing.id).then(function () { return Promise.reject({ __handled: true }); });
+      }
+      if (existing) {
+        return resolveSiteLabel_(existing.site_id).then(function (label) {
+          revertOptimisticTrf_();
+          showToast_('Ese número de serie ya está registrado en ' + label + '. No se puede duplicar.', 'error');
+          return Promise.reject({ __handled: true });
+        });
+      }
+      return platePhotoPromise;
+    })
+    .then(function (photo) {
+      if (photo) { payload.file_base64 = photo.base64; payload.file_mime_type = photo.mimeType; }
+
+      callApi('createTransformer', 'POST', payload)
+        .then(function () { return callApi('listTransformers', 'GET', { site_id: siteId }); })
+        .then(function (transformers) {
+          if (state.currentSiteId !== siteId) return; // el técnico ya cambió de sitio
+          state.transformers = transformers || [];
+          saveDraft_('ah_cache_transformers_' + siteId, state.transformers);
+          renderDashboard();
+          showToast_('Equipo guardado correctamente', 'success');
+        })
+        .catch(function (err) {
+          if (err.status === 402 || err.status === 403) {
+            revertOptimisticTrf_();
+            return;
+          }
+          var rec = state.transformers.filter(function (t) { return t.id === tempId; })[0];
+          if (rec) { rec._pending = false; rec._error = true; rec._errorMessage = formatNetworkAwareError_(err); rec._retryAction = 'createTransformer'; rec._retryPayload = payload; }
+          saveDraft_('ah_cache_transformers_' + siteId, state.transformers);
+          if (state.currentSiteId === siteId) renderDashboard();
+          showToast_('No se pudo guardar el equipo "' + serial + '". Quedó pendiente de sincronizar.', 'error');
+        });
+    })
+    .catch(function (err) {
+      if (err && err.__handled) return; // ya se mostró el mensaje de duplicado/reapertura, fila optimista ya revertida
+      // checkSerialExists_ o la lectura de la foto fallaron ANTES de llegar al
+      // POST real — la fila optimista ya está en pantalla (ver arriba) y acá
+      // nunca se tocó, así que no puede quedar pegada en "pendiente" para
+      // siempre: se marca con error y reintento, mismo criterio que si el
+      // POST real hubiera fallado.
+      if (err && (err.status === 402 || err.status === 403)) { revertOptimisticTrf_(); return; }
+      var rec = state.transformers.filter(function (t) { return t.id === tempId; })[0];
+      if (rec) { rec._pending = false; rec._error = true; rec._errorMessage = formatNetworkAwareError_(err || {}); rec._retryAction = 'createTransformer'; rec._retryPayload = payload; }
+      saveDraft_('ah_cache_transformers_' + siteId, state.transformers);
+      if (state.currentSiteId === siteId) renderDashboard();
+      showToast_('No se pudo guardar el equipo "' + serial + '". Quedó pendiente de sincronizar.', 'error');
+    });
+}
+
+/** Reintenta el guardado en segundo plano de un Equipo marcado como pendiente/error
+ *  (creación con id temporal, o edición sobre un id real) sin pedir datos de nuevo. */
+function retryPendingTransformer_(id) {
+  var siteId = state.currentSiteId;
+  var rec = state.transformers.filter(function (t) { return t.id === id; })[0];
+  if (!rec || !rec._retryAction) return;
+  rec._pending = true; rec._error = false; rec._errorMessage = '';
+  renderDashboard();
+
+  var action = rec._retryAction;
+  var payload = rec._retryPayload;
+
+  // El número de serie pudo haberse registrado desde otro dispositivo mientras
+  // este registro estaba pendiente — se revalida antes de reenviar a ciegas.
+  // En un reintento de EDICIÓN, un match contra el propio id no es conflicto
+  // (es el mismo equipo con su serie sin cambios).
+  checkSerialExists_(payload.serial_number)
+    .then(function (existing) {
+      if (existing && existing.id !== id) {
+        return Promise.reject({ __serialConflict: true, existing: existing });
+      }
+      return callApi(action, 'POST', payload);
+    })
+    .then(function () { return callApi('listTransformers', 'GET', { site_id: siteId }); })
+    .then(function (transformers) {
+      if (state.currentSiteId !== siteId) return;
+      state.transformers = transformers || [];
+      saveDraft_('ah_cache_transformers_' + siteId, state.transformers);
+      renderDashboard();
+      showToast_('Equipo sincronizado', 'success');
+    })
+    .catch(function (err) {
+      if (err.status === 402 || err.status === 403) return;
+      var r = state.transformers.filter(function (t) { return t.id === id; })[0];
+      var isConflict = err && err.__serialConflict;
+      var message = isConflict
+        ? 'Conflicto: el número de serie "' + payload.serial_number + '" ya quedó registrado desde otro dispositivo mientras este registro estaba pendiente. No se reenvió — revísalo antes de reintentar.'
+        : formatNetworkAwareError_(err);
+      if (r) { r._pending = false; r._error = true; r._errorMessage = message; }
+      saveDraft_('ah_cache_transformers_' + siteId, state.transformers);
+      if (state.currentSiteId === siteId) renderDashboard();
+      showToast_(isConflict ? message : ('Sigue sin poder sincronizarse. ' + message), 'error');
+    });
+}
+
+function openEditTransformerModal_() {
+  var t = state.currentTransformer;
+  if (!t) return;
+  document.getElementById('editTrfEstadoEquipo').value = t.estado_equipo || 'Activo';
+  document.getElementById('editTrfSerial').value = t.serial_number || '';
+  document.getElementById('editTrfPhaseType').value = t.phase_type || '';
+  document.getElementById('editTrfManufacturer').value = t.manufacturer || '';
+  document.getElementById('editTrfVectorGroup').value = t.vector_group || '';
+  document.getElementById('editTrfPower').value = t.rated_power_kva || '';
+  document.getElementById('editTrfHv').value = t.hv_nominal_voltage || '';
+  document.getElementById('editTrfLv').value = t.lv_nominal_voltage || '';
+  document.getElementById('editTrfCooling').value = t.cooling_type || '';
+  document.getElementById('editTrfImpedance').value = t.impedance_percent || '';
+  document.getElementById('editTrfOilVolume').value = t.volumen_aceite || '';
+  document.getElementById('editTrfInsulation').value = t.insulation_type || '';
+  document.getElementById('editTrfMaterialAt').value = t.at_devanado_material || '';
+  document.getElementById('editTrfMaterialBt').value = t.bt_devanado_material || '';
+  document.getElementById('editTrfYear').value = t.manufacture_year || '';
+  document.getElementById('editTrfPlatePhoto').value = '';
+  document.getElementById('editTrfPlatePhotoNote').innerHTML = t.plate_photo_url
+    ? 'Ya tiene una foto — <a href="' + t.plate_photo_url + '" target="_blank" rel="noopener">verla</a>. Elegí un archivo para reemplazarla.'
+    : 'Este equipo todavía no tiene foto de la placa.';
+  document.getElementById('editTrfTapPositions').value = t.numero_posiciones_tap || '';
+  document.getElementById('editTrfPosTapNominal').value = t.posicion_tap_nominal || '';
+  document.getElementById('editTrfPosActualTap').value = t.posicion_actual_tap || '';
+  document.getElementById('editTrfTtrOfertado').checked = t.ttr_ofertado !== false;
+  document.getElementById('editTrfDevanadosOfertado').checked = t.resistencia_devanados_ofertado !== false;
+  document.getElementById('editTrfAislamientoOfertado').checked = t.aislamiento_ofertado !== false;
+  setStatus_(document.getElementById('editTransformerStatus'), '', false);
+  document.getElementById('editTransformerModal').classList.add('open');
+  document.getElementById('editTransformerModalBackdrop').classList.add('open');
+}
+
+function closeEditTransformerModal_() {
+  document.getElementById('editTransformerModal').classList.remove('open');
+  document.getElementById('editTransformerModalBackdrop').classList.remove('open');
+}
+
+function handleEditTransformerSubmit(e) {
+  e.preventDefault();
+  var statusEl = document.getElementById('editTransformerStatus');
+  var hv = parseDecimal_(document.getElementById('editTrfHv').value);
+  var lv = parseDecimal_(document.getElementById('editTrfLv').value);
+  var power = parseDecimal_(document.getElementById('editTrfPower').value);
+  var impedance = parseDecimal_(document.getElementById('editTrfImpedance').value);
+  var oilVolume = parseDecimal_(document.getElementById('editTrfOilVolume').value);
+  var year = document.getElementById('editTrfYear').value.trim();
+  var id = state.currentTransformerId;
+  var siteId = state.currentSiteId;
+
+  setStatus_(statusEl, '', false);
+  var payload = {
+    id: id,
+    estado_equipo: document.getElementById('editTrfEstadoEquipo').value,
+    serial_number: document.getElementById('editTrfSerial').value.trim(),
+    manufacturer: document.getElementById('editTrfManufacturer').value.trim(),
+    vector_group: document.getElementById('editTrfVectorGroup').value.trim() || null,
+    rated_power_kva: isNaN(power) ? null : power,
+    hv_nominal_voltage: isNaN(hv) ? null : hv,
+    lv_nominal_voltage: isNaN(lv) ? null : lv,
+    cooling_type: document.getElementById('editTrfCooling').value || null,
+    impedance_percent: isNaN(impedance) ? null : impedance,
+    volumen_aceite: isNaN(oilVolume) ? null : oilVolume,
+    insulation_type: document.getElementById('editTrfInsulation').value.trim() || null,
+    at_devanado_material: document.getElementById('editTrfMaterialAt').value || null,
+    bt_devanado_material: document.getElementById('editTrfMaterialBt').value || null,
+    manufacture_year: year || null,
+    ttr_ofertado: document.getElementById('editTrfTtrOfertado').checked,
+    resistencia_devanados_ofertado: document.getElementById('editTrfDevanadosOfertado').checked,
+    aislamiento_ofertado: document.getElementById('editTrfAislamientoOfertado').checked
+  };
+  // Fases: mismos valores que la creación (TRIFASICO/MONOFASICO). Si el equipo
+  // trae un valor desconocido y no se eligió ninguno, no se manda (no se pisa).
+  var editPhaseType = document.getElementById('editTrfPhaseType').value;
+  if (editPhaseType) payload.phase_type = editPhaseType;
+
+  // El número de posiciones de TAP y la posición del TAP nominal solo se
+  // tocan si el técnico diligenció al menos uno de los dos; vacíos = se
+  // mantiene el tap_config actual del equipo tal cual (no rompe equipos ya
+  // creados ni sus TAPs ya registrados en pruebas anteriores). Si solo se
+  // diligencia uno de los dos, el otro se toma del equipo actual.
+  var tapPositionsRaw = document.getElementById('editTrfTapPositions').value.trim();
+  var tapPositionsCount = tapPositionsRaw ? parseInt(tapPositionsRaw, 10) : null;
+  if (tapPositionsCount !== null && (isNaN(tapPositionsCount) || tapPositionsCount < 1)) tapPositionsCount = null;
+  var posTapNominalRaw = document.getElementById('editTrfPosTapNominal').value.trim();
+  var posTapNominalInput = posTapNominalRaw ? parseInt(posTapNominalRaw, 10) : null;
+  if (posTapNominalInput !== null && (isNaN(posTapNominalInput) || posTapNominalInput < 1)) posTapNominalInput = null;
+
+  // Posición actual del conmutador (2026-10-01) — a diferencia del nominal y
+  // del número de posiciones, NUNCA afecta tap_config (no es un dato de
+  // fábrica, es dónde está el conmutador HOY) — se valida y se manda aparte,
+  // fuera del bloque que regenera tap_config más abajo.
+  var posActualTapRaw = document.getElementById('editTrfPosActualTap').value.trim();
+  var posActualTapInput = posActualTapRaw ? parseInt(posActualTapRaw, 10) : null;
+  if (posActualTapRaw) {
+    var currentTapCountForActual = (state.currentTransformer && state.currentTransformer.tap_config && state.currentTransformer.tap_config.numPositions) || 5;
+    if (isNaN(posActualTapInput) || posActualTapInput < 1 || posActualTapInput > currentTapCountForActual) {
+      setStatus_(statusEl, 'Posición actual del conmutador debe ser un número entre 1 y ' + currentTapCountForActual, false, true);
+      return;
+    }
+    payload.posicion_actual_tap = posActualTapInput;
+  }
+
+  if (tapPositionsCount || posTapNominalInput) {
+    var currentCfg = (state.currentTransformer && state.currentTransformer.tap_config) || {};
+    var effectiveCount = tapPositionsCount || currentCfg.numPositions || 5;
+    var effectiveNominal = posTapNominalInput || (state.currentTransformer && state.currentTransformer.posicion_tap_nominal) || null;
+    if (effectiveNominal && effectiveNominal > effectiveCount) {
+      setStatus_(statusEl, 'Posición del TAP nominal debe ser un número entre 1 y ' + effectiveCount, false, true);
+      return;
+    }
+    if (tapPositionsCount) payload.numero_posiciones_tap = tapPositionsCount;
+    if (posTapNominalInput) payload.posicion_tap_nominal = posTapNominalInput;
+    payload.tap_config = {
+      nominalVoltage: currentCfg.nominalVoltage || 0,
+      stepPercentage: currentCfg.stepPercentage || 2.5,
+      numPositions: effectiveCount,
+      neutralPosition: effectiveNominal || Math.ceil(effectiveCount / 2),
+      positions: buildDefaultTapPositions_(currentCfg.nominalVoltage || 0, effectiveCount, effectiveNominal)
+    };
+  }
+
+  // Local-first: se refleja el cambio de inmediato tanto en el detalle como en la
+  // fila del panel; el POST real corre en segundo plano. La foto (si se eligió
+  // un archivo nuevo) sí necesita leerse de forma asíncrona ANTES de armar el
+  // payload real de la API — mismo patrón que handleCreateTransformerSubmit,
+  // pero acá el resto del flujo ya era local-first/optimista, así que solo la
+  // parte que sube al backend espera a `readFileAsBase64_`; el reflejo local
+  // (Object.assign/renderDetail/cerrar el modal) no depende de la foto.
+  Object.assign(state.currentTransformer, payload);
+  renderDetail();
+  var rec = state.transformers.filter(function (t) { return t.id === id; })[0];
+  if (rec) {
+    Object.assign(rec, payload);
+    rec._pending = true; rec._error = false; rec._errorMessage = '';
+    saveDraft_('ah_cache_transformers_' + siteId, state.transformers);
+    renderDashboard();
+  }
+  saveDraft_('ah_cache_transformer_' + id, state.currentTransformer);
+  closeEditTransformerModal_();
+
+  readFileAsBase64_(document.getElementById('editTrfPlatePhoto'))
+    .then(function (photo) {
+      var apiPayload = payload;
+      if (photo) apiPayload = Object.assign({}, payload, { file_base64: photo.base64, file_mime_type: photo.mimeType });
+      return callApi('updateTransformer', 'POST', apiPayload);
+    })
+    .then(function () { return callApi('listTransformers', 'GET', { site_id: siteId }); })
+    .then(function (transformers) {
+      if (state.currentSiteId === siteId) {
+        state.transformers = transformers || [];
+        saveDraft_('ah_cache_transformers_' + siteId, state.transformers);
+        renderDashboard();
+      }
+      return callApi('getTransformer', 'GET', { id: id });
+    })
+    .then(function (transformer) {
+      if (state.currentTransformerId === id) {
+        state.currentTransformer = transformer;
+        saveDraft_('ah_cache_transformer_' + id, transformer);
+        renderDetail();
+      }
+      showToast_('Equipo actualizado', 'success');
+    })
+    .catch(function (err) {
+      if (err.status === 402 || err.status === 403) return;
+      var r = state.transformers.filter(function (t) { return t.id === id; })[0];
+      if (r) { r._pending = false; r._error = true; r._errorMessage = formatNetworkAwareError_(err); r._retryAction = 'updateTransformer'; r._retryPayload = payload; }
+      saveDraft_('ah_cache_transformers_' + siteId, state.transformers);
+      if (state.currentSiteId === siteId) renderDashboard();
+      showToast_('No se pudo guardar el cambio. Quedó pendiente de sincronizar.', 'error');
+    });
+}
+
+/** Genera las posiciones del cambiador de tomas. `numPositions` viene del
+ *  campo de placa `numero_posiciones_tap` cuando el técnico lo diligencia —
+ *  si no, se mantiene el default histórico de 5. `nominalPosition` viene de
+ *  `posicion_tap_nominal` (placa) — el fabricante puede marcar el TAP
+ *  nominal en cualquier posición, no necesariamente la central; si no se
+ *  diligencia, se asume la posición central (comportamiento histórico, no
+ *  rompe equipos ya creados). Fórmula: voltaje(p) = nominal × (1 + (posición
+ *  nominal − p) × 0.025) — equivalente algebraicamente a la fórmula vieja
+ *  cuando `nominalPosition` es la central, solo reescrita para permitir que
+ *  el nominal esté en cualquier posición. */
+function buildDefaultTapPositions_(nominalVoltage, numPositions, nominalPosition) {
+  var step = 2.5, n = numPositions > 0 ? numPositions : 5;
+  var neutral = (nominalPosition >= 1 && nominalPosition <= n) ? nominalPosition : Math.ceil(n / 2);
+  var positions = [];
+  for (var p = 1; p <= n; p++) {
+    positions.push({ position: p, voltage: Math.round(nominalVoltage * (1 + (neutral - p) * step / 100)) });
+  }
+  return positions;
+}
+
+function handleChangePasswordSubmit(e) {
+  e.preventDefault();
+  var newPassword = document.getElementById('newPassword').value;
+  var confirmPassword = document.getElementById('confirmPassword').value;
+  var errEl = document.getElementById('changePasswordError');
+  var btn = document.getElementById('changePasswordBtn');
+
+  if (newPassword !== confirmPassword) {
+    setStatus_(errEl, 'Las contraseñas no coinciden', false, true);
+    return;
+  }
+
+  btn.disabled = true;
+  setStatus_(errEl, '', false);
+
+  callAuthApi('changePassword', {
+    usuario: state.pendingOldUsuario,
+    oldPassword: state.pendingOldPassword,
+    newPassword: newPassword
+  })
+    .then(function (json) {
+      if (!json.ok) {
+        setStatus_(errEl, mapAuthError_(json.error), false, true);
+        return;
+      }
+      state.pendingOldPassword = null;
+      state.pendingOldUsuario = null;
+      saveSession_();
+      renderAdminNavAndPanel();
+      renderRestrictedModuleNav_();
+      ensureOperatorName_();
+      return startApp_();
+    })
+    .catch(function (err) {
+      setStatus_(errEl, 'No se pudo cambiar la contraseña: ' + err.message, false, true);
+    })
+    .then(function () { btn.disabled = false; });
+}
+
+// ---------------------------------------------------------------
+// Panel de administración (RBAC) — solo se agrega al DOM para rol Administrador
+// ---------------------------------------------------------------
+
+function renderAdminNavAndPanel() {
+  if (state.role !== 'Administrador') return;
+
+  // Hoja "Más" (móvil): el ítem solo se crea para rol Administrador — nunca existe
+  // en el DOM para otros roles, ni siquiera oculto.
+  if (!document.getElementById('moreSheetAdminItem')) {
+    var moreItem = document.createElement('button');
+    moreItem.type = 'button';
+    moreItem.className = 'action-sheet-item';
+    moreItem.id = 'moreSheetAdminItem';
+    moreItem.dataset.view = 'admin';
+    moreItem.innerHTML = '<svg width="18" height="18" viewBox="0 0 16 16" fill="none"><circle cx="8" cy="5.2" r="2.7" stroke="currentColor" stroke-width="1.4"/><path d="M2.5 14c0-3 2.5-4.8 5.5-4.8s5.5 1.8 5.5 4.8" stroke="currentColor" stroke-width="1.4"/></svg>Gestión de usuarios';
+    moreItem.addEventListener('click', function () { showView('admin'); });
+    var moreSheetUserP = document.getElementById('moreSheetUser').closest('p');
+    moreSheetUserP.insertAdjacentElement('afterend', moreItem);
+  }
+
+  if (document.getElementById('view-admin')) return;
+
+  var previewLabel = document.getElementById('navLabelPreview');
+
+  var navLabel = document.createElement('div');
+  navLabel.className = 'nav-label';
+  navLabel.textContent = 'Administración';
+
+  var navItem = document.createElement('div');
+  navItem.className = 'nav-item';
+  navItem.dataset.view = 'admin';
+  navItem.innerHTML = '<svg width="16" height="16" viewBox="0 0 16 16" fill="none"><circle cx="8" cy="5.2" r="2.7" stroke="currentColor" stroke-width="1.4"/><path d="M2.5 14c0-3 2.5-4.8 5.5-4.8s5.5 1.8 5.5 4.8" stroke="currentColor" stroke-width="1.4"/></svg>Gestión de usuarios';
+  navItem.addEventListener('click', function () { showView('admin'); });
+
+  previewLabel.parentNode.insertBefore(navLabel, previewLabel);
+  previewLabel.parentNode.insertBefore(navItem, previewLabel);
+
+  var section = document.createElement('section');
+  section.id = 'view-admin';
+  section.hidden = true;
+  section.innerHTML =
+    '<div class="topbar"><div><h1>Gestión de usuarios</h1><p>Crea técnicos y supervisores con acceso a Gestión de Pruebas</p></div>' +
+    '<div class="tenant-chip">' + APP_ID + '</div></div>' +
+    '<div class="view">' +
+    '<div class="panel" style="max-width:480px;">' +
+    '<div class="panel-head"><h2>Nuevo usuario</h2></div>' +
+    '<p class="field-note" style="padding:0 18px;">El usuario es lo que la persona escribe para iniciar sesión (sin espacios, ej. <span class="mono">juan.perez</span>). Elige <strong>Técnico</strong> para quien registra pruebas en campo, o <strong>Supervisor</strong> para quien además puede certificar o rechazar esas pruebas.</p>' +
+    '<form id="createUserForm" style="padding:16px 18px; display:flex; flex-direction:column; gap:13px;">' +
+    '<div class="field"><label>Usuario</label><input class="mono" id="newUserUsuario" placeholder="tecnico.nombre" required></div>' +
+    '<div class="field"><label>Contraseña temporal</label><input type="password" id="newUserPassword" required minlength="8"></div>' +
+    '<div class="field"><label>Rol</label><select id="newUserRol"><option value="Tecnico">Técnico</option><option value="Supervisor">Supervisor</option></select></div>' +
+    '<button class="btn primary" type="submit" id="createUserBtn">Crear usuario</button>' +
+    '<span class="status-line" id="createUserStatus" hidden></span>' +
+    '</form>' +
+    '<div class="source-strip" style="display:flex; justify-content:space-between; padding:10px 18px; font-size:11.5px; color:var(--text-muted); background:var(--surface-alt);">' +
+    '<span>El usuario nuevo deberá cambiar esta contraseña al entrar</span><span class="tag">Temporal</span></div>' +
+    '</div>' +
+    '<div class="panel" style="max-width:480px; margin-top:18px;">' +
+    '<div class="panel-head"><h2>Usuarios existentes</h2></div>' +
+    '<p class="field-note" style="padding:0 18px 12px;">Un usuario <strong>Inactivo</strong> no puede iniciar sesión, aunque su contraseña siga siendo correcta — usa "Desactivar" en vez de crear uno nuevo cuando alguien deje de trabajar contigo, y "Activar" para devolverle el acceso.</p>' +
+    '<div style="overflow-x:auto;"><table>' +
+    '<thead><tr><th>Usuario</th><th>Rol</th><th>Estado</th><th></th></tr></thead>' +
+    '<tbody id="adminUsersRows"><tr><td colspan="4" class="empty-note">Cargando…</td></tr></tbody>' +
+    '</table></div>' +
+    '</div>' +
+    '</div>';
+
+  document.querySelector('main').appendChild(section);
+  document.getElementById('createUserForm').addEventListener('submit', handleCreateUserSubmit);
+  loadAdminUsersAndRender_();
+}
+
+/** Solo los usuarios de ESTA app (appId: APP_ID) — autenticación propia es un
+ *  IdP compartido con otros clientes del usuario (otros clientes, etc.),
+ *  handleListUsers ya filtra server-side para que nunca aparezca nadie de
+ *  otro cliente aquí. */
+function loadAdminUsersAndRender_() {
+  var tbody = document.getElementById('adminUsersRows');
+  if (!tbody) return;
+  callAuthApi('listUsers', { token: state.token, appId: APP_ID })
+    .then(function (json) {
+      if (!json.ok) {
+        tbody.innerHTML = '<tr><td colspan="4" class="empty-note">' + escapeHtml_(mapAuthError_(json.error)) + '</td></tr>';
+        return;
+      }
+      if (!json.users.length) {
+        tbody.innerHTML = '<tr><td colspan="4" class="empty-note">Todavía no hay usuarios creados.</td></tr>';
+        return;
+      }
+      tbody.innerHTML = json.users.map(function (u) {
+        var pillClass = u.activo ? 'success' : 'danger';
+        var estadoLabel = u.activo ? 'Activo' : 'Inactivo';
+        var toggleLabel = u.activo ? 'Desactivar' : 'Activar';
+        var isSelf = state.username && u.usuario.toLowerCase() === state.username.toLowerCase();
+        var actions = '<button type="button" class="btn" onclick="handleToggleUserActive_(\'' + escapeHtml_(u.usuario) + '\', ' + !u.activo + ')">' + toggleLabel + '</button>';
+        if (!isSelf) {
+          actions += ' <button type="button" class="btn" style="color:var(--danger);" onclick="handleDeleteUserAccount_(\'' + escapeHtml_(u.usuario) + '\')">Eliminar</button>';
+        }
+        return '<tr>' +
+          '<td class="mono">' + escapeHtml_(u.usuario) + '</td>' +
+          '<td>' + escapeHtml_(u.rol) + '</td>' +
+          '<td><span class="pill ' + pillClass + '">' + estadoLabel + '</span></td>' +
+          '<td style="white-space:nowrap;">' + actions + '</td>' +
+          '</tr>';
+      }).join('');
+    })
+    .catch(function (err) {
+      tbody.innerHTML = '<tr><td colspan="4" class="empty-note">No se pudo cargar: ' + escapeHtml_(err.message) + '</td></tr>';
+    });
+}
+
+function handleToggleUserActive_(usuario, nextActivo) {
+  if (!confirm((nextActivo ? 'Activar' : 'Desactivar') + ' a "' + usuario + '"?')) return;
+  callAuthApi('setUserActive', { token: state.token, appId: APP_ID, usuario: usuario, activo: nextActivo })
+    .then(function (json) {
+      if (!json.ok) { alert(mapAuthError_(json.error)); return; }
+      loadAdminUsersAndRender_();
+    })
+    .catch(function (err) { alert('No se pudo cambiar el estado: ' + err.message); });
+}
+
+/** Irreversible — a diferencia de desactivar, esto borra la fila del
+ *  usuario por completo. No se puede deshacer. */
+function handleDeleteUserAccount_(usuario) {
+  if (!confirm('¿Eliminar el usuario "' + usuario + '" para siempre? Esta acción no se puede deshacer.')) return;
+  callAuthApi('deleteUser', { token: state.token, appId: APP_ID, usuario: usuario })
+    .then(function (json) {
+      if (!json.ok) { alert(mapAuthError_(json.error)); return; }
+      loadAdminUsersAndRender_();
+    })
+    .catch(function (err) { alert('No se pudo eliminar el usuario: ' + err.message); });
+}
+
+function removeAdminNavAndPanel() {
+  var moreItem = document.getElementById('moreSheetAdminItem');
+  if (moreItem) moreItem.remove();
+
+  var navItem = document.querySelector('.nav-item[data-view="admin"]');
+  if (navItem) {
+    var label = navItem.previousElementSibling;
+    if (label && label.classList.contains('nav-label')) label.remove();
+    navItem.remove();
+  }
+  var section = document.getElementById('view-admin');
+  if (section) section.remove();
+}
+
+// ---------------------------------------------------------------
+// Módulos "Comercial" y "Panel General" (RBAC) — matriz completa en
+// CLAUDE.md. "Sin acceso" para Técnico: igual que Administración, no se
+// agregan al DOM en absoluto para ese rol (no solo display:none). Ambos
+// son placeholders de navegación hoy — el contenido real se construye
+// después, sin tener que reabrir la navegación ni la lógica de roles.
+// ---------------------------------------------------------------
+
+var RESTRICTED_MODULES_ = [];
+
+function renderRestrictedModuleNav_() {
+  if (state.role === 'Tecnico') return;
+
+  var moreAnchor = document.getElementById('moreSheetDocumentsItem');
+  var sidebarAnchor = document.getElementById('navItemDocuments');
+
+  RESTRICTED_MODULES_.forEach(function (mod) {
+    // Hoja "Más" (móvil)
+    if (moreAnchor && !document.getElementById('moreSheet_' + mod.view)) {
+      var moreItem = document.createElement('button');
+      moreItem.type = 'button';
+      moreItem.className = 'action-sheet-item';
+      moreItem.id = 'moreSheet_' + mod.view;
+      moreItem.dataset.view = mod.view;
+      moreItem.innerHTML = mod.icon + mod.label;
+      moreItem.addEventListener('click', function () { showView(mod.view); });
+      moreAnchor.insertAdjacentElement('afterend', moreItem);
+      moreAnchor = moreItem; // el siguiente módulo se ancla justo después de este
+    }
+
+    // Barra lateral (escritorio)
+    if (sidebarAnchor && !document.querySelector('.nav-item[data-view="' + mod.view + '"]')) {
+      var navItem = document.createElement('div');
+      navItem.className = 'nav-item';
+      navItem.dataset.view = mod.view;
+      navItem.innerHTML = mod.icon + mod.label;
+      navItem.addEventListener('click', function () { showView(mod.view); });
+      sidebarAnchor.insertAdjacentElement('afterend', navItem);
+      sidebarAnchor = navItem; // el siguiente módulo se ancla justo después de este
+    }
+
+    // Vista real (Comercial) o placeholder (los demás módulos sin construir) —
+    // solo se crea si no existe todavía.
+    if (!document.getElementById('view-' + mod.view)) {
+      var section = document.createElement('section');
+      section.id = 'view-' + mod.view;
+      section.hidden = true;
+      if (mod.view === 'commercial') {
+        section.innerHTML =
+          '<div class="topbar"><div><h1>' + mod.title + '</h1><p>' + mod.subtitle + '</p></div></div>' +
+          '<div class="view" id="commercialViewBody"></div>';
+      } else if (mod.view === 'general-dashboard') {
+        section.innerHTML =
+          '<div class="topbar"><div><h1>' + mod.title + '</h1><p>' + mod.subtitle + '</p></div></div>' +
+          '<div class="view" id="generalDashboardViewBody"></div>';
+      } else {
+        section.innerHTML =
+          '<div class="topbar"><div><h1>' + mod.title + '</h1><p>' + mod.subtitle + '</p></div></div>' +
+          '<div class="view"><div class="panel"><div class="panel-head"><h2>Próximamente</h2></div>' +
+          '<div class="empty-note">Este módulo está en diseño — se construirá cuando se valide el alcance completo con el cliente.</div>' +
+          '</div></div>';
+      }
+      document.querySelector('main').appendChild(section);
+    }
+  });
+}
+
+function removeRestrictedModuleNav_() {
+  RESTRICTED_MODULES_.forEach(function (mod) {
+    var moreItem = document.getElementById('moreSheet_' + mod.view);
+    if (moreItem) moreItem.remove();
+    var navItem = document.querySelector('.nav-item[data-view="' + mod.view + '"]');
+    if (navItem) navItem.remove();
+    var section = document.getElementById('view-' + mod.view);
+    if (section) section.remove();
+  });
+}
+
+function handleCreateUserSubmit(e) {
+  e.preventDefault();
+  var usuario = document.getElementById('newUserUsuario').value.trim();
+  var password = document.getElementById('newUserPassword').value;
+  var rol = document.getElementById('newUserRol').value;
+  var btn = document.getElementById('createUserBtn');
+  var status = document.getElementById('createUserStatus');
+
+  btn.disabled = true;
+  setStatus_(status, 'Creando…', false);
+
+  callAuthApi('createUser', {
+    token: state.token,
+    usuario: usuario,
+    password: password,
+    rol: rol,
+    appsPermitidas: APP_ID
+  })
+    .then(function (json) {
+      if (!json.ok) {
+        setStatus_(status, mapAuthError_(json.error), false, true);
+        return;
+      }
+      setStatus_(status, 'Usuario "' + usuario + '" creado. Debe cambiar la contraseña al entrar.', true);
+      document.getElementById('createUserForm').reset();
+      loadAdminUsersAndRender_();
+    })
+    .catch(function (err) { setStatus_(status, 'No se pudo crear el usuario: ' + err.message, false, true); })
+    .then(function () { btn.disabled = false; });
+}
+
+// ---------------------------------------------------------------
+// Dashboard
+// ---------------------------------------------------------------
+
+function estadoEquipoPillClass_(estado) {
+  if (estado === 'Fuera de servicio') return 'danger';
+  if (estado === 'Dado de baja') return 'neutral';
+  return 'success'; // Activo
+}
+
+function renderDashboard() {
+  var tbody = document.getElementById('dashboardRows');
+  document.getElementById('statTransformerCount').textContent = state.transformers.length;
+  document.getElementById('statSpecialCount').textContent = state.transformers.filter(function (t) { return t.is_special_design; }).length;
+
+  if (state.transformers.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="5" class="empty-note">No hay transformadores registrados todavía para este cliente. Créalos con la acción <span class="mono">createTransformer</span>.</td></tr>';
+    return;
+  }
+
+  tbody.innerHTML = state.transformers.map(function (t) {
+    var phaseLabel = (t.phase_type === 'MONOFASICO' ? 'Monofásico' : 'Trifásico') + (t.vector_group ? ' &middot; ' + escapeHtml_(t.vector_group) : '');
+    var specialTag = t.is_special_design ? ' <span class="tag">Especial</span>' : '';
+    var isNew = String(t.id).indexOf('tmp_') === 0;
+    var statusCell;
+    if (t._pending) {
+      statusCell = '<span class="pill neutral">Sincronizando&hellip;</span>';
+    } else if (t._error) {
+      statusCell = '<button type="button" class="pill danger pill-btn" title="' + escapeHtml_(t._errorMessage || 'Reintentar') + '" onclick="event.stopPropagation(); retryPendingTransformer_(\'' + t.id + '\')">Pendiente &middot; reintentar</button>';
+    } else {
+      var deleteBtn = state.role === 'Administrador'
+        ? '<button type="button" class="matrix-remove" title="Eliminar" onclick="event.stopPropagation(); handleDeleteTransformer_(\'' + t.id + '\')">&times;</button>'
+        : '';
+      statusCell = '<span class="pill ' + estadoEquipoPillClass_(t.estado_equipo) + '">' + escapeHtml_(t.estado_equipo || 'Activo') + '</span>' + deleteBtn;
+    }
+    var rowOpen = (isNew || t._pending) ? '<tr>' : '<tr class="rowlink" onclick="openTransformer(\'' + t.id + '\')">';
+    return rowOpen +
+      '<td class="mono">' + escapeHtml_(t.serial_number) + '</td>' +
+      '<td>' + escapeHtml_(t.manufacturer || '—') + '</td>' +
+      '<td>' + phaseLabel + specialTag + '</td>' +
+      '<td>' + fmtDate_(t.updated_at) + '</td>' +
+      '<td style="display:flex; align-items:center; justify-content:flex-end; gap:8px;">' + statusCell + '</td>' +
+      '</tr>';
+  }).join('');
+}
+
+/** Solo Administrador (el backend también lo exige). Elimina el equipo y sus pruebas en cascada. */
+function handleDeleteTransformer_(id) {
+  var t = state.transformers.filter(function (x) { return x.id === id; })[0];
+  if (!t) return;
+  if (!confirm('¿Eliminar el equipo "' + t.serial_number + '" y todas sus pruebas registradas? Esta acción no se puede deshacer.')) return;
+  callApi('deleteTransformer', 'POST', { id: id })
+    .then(function () {
+      clearDraft_('ah_cache_transformers_' + state.currentSiteId);
+      return loadDashboardAndShow_();
+    })
+    .catch(function (err) {
+      if (err.status === 402 || err.status === 403) return;
+      alert('No se pudo eliminar: ' + err.message);
+    });
+}
+
+function openTransformer(id) {
+  document.getElementById('detailTopTitle').textContent = 'Cargando…';
+  showView('detail');
+
+  var cacheKey = 'ah_cache_transformer_' + id;
+  var testsCacheKey = 'ah_cache_tests_' + id;
+  var cached = loadDraft_(cacheKey);
+  if (cached) {
+    state.currentTransformerId = id;
+    state.currentTransformer = cached;
+    state.currentTests = loadDraft_(testsCacheKey) || [];
+    renderDetail();
+    resetTtrStateFromTransformer();
+    resetMatrixStateFromTransformer();
+    resetWindingStateFromTransformer();
+    resetOilStateFromTransformer();
+    resetInsulationStateFromTransformer();
+  }
+
+  return Promise.all([
+    callApi('getTransformer', 'GET', { id: id }),
+    callApi('listTests', 'GET', { transformer_id: id })
+  ]).then(function (results) {
+    state.currentTransformerId = id;
+    state.currentTransformer = results[0];
+    state.currentTests = results[1] || [];
+    saveDraft_(cacheKey, state.currentTransformer);
+    saveDraft_(testsCacheKey, state.currentTests);
+    renderDetail();
+    resetTtrStateFromTransformer();
+    resetMatrixStateFromTransformer();
+    resetWindingStateFromTransformer();
+    resetOilStateFromTransformer();
+    resetInsulationStateFromTransformer();
+    refreshElectricalReportStatus_(); // P1: informe vigente del ciclo actual (sin bloquear)
+  }).catch(function (err) {
+    if (err.status === 402 || err.status === 403) return;
+    if (!cached) {
+      alert('No se pudo cargar el transformador: ' + err.message);
+      showView('dashboard');
+    }
+  });
+}
+
+// ---------------------------------------------------------------
+// Detalle del transformador
+// ---------------------------------------------------------------
+
+function renderDetail() {
+  var t = state.currentTransformer;
+  if (!t) return;
+
+  document.getElementById('detailTopTitle').textContent = t.serial_number;
+  document.getElementById('detailTitle').textContent = 'Transformador ' + t.serial_number;
+  document.getElementById('detailStatusChip').textContent = 'Estado: ' + (t.estado_equipo || 'Activo');
+
+  var phaseLabel = t.phase_type === 'MONOFASICO' ? 'Monofásico' : 'Trifásico';
+  var powerLabel = t.rated_power_kva ? (t.rated_power_kva + ' kVA') : null;
+  var siteLabel = state.currentSite ? (state.currentSite.client_name + ' · ' + state.currentSite.project_name) : null;
+  document.getElementById('detailMeta').textContent =
+    [siteLabel, phaseLabel, powerLabel].filter(Boolean).join(' · ');
+
+  var badges = [];
+  if (t.is_special_design) badges.push('<span class="tag">Diseño especial</span>');
+  badges.push('<span class="pill neutral">Grupo: ' + escapeHtml_(t.vector_group || 'N/A') + '</span>');
+  if (t.electrical_report_url) {
+    badges.push('<a class="pill success" href="' + t.electrical_report_url + '" target="_blank" rel="noopener">Informe eléctrico combinado (PDF)</a>');
+  }
+
+  // Alcance de Pruebas Eléctricas ofertadas para este equipo (2026-09-12) —
+  // mismo criterio que Aceite: se muestra qué está marcado y si ya tiene una
+  // prueba Certificada de ese tipo, para que el Supervisor sepa de un
+  // vistazo qué falta antes de poder usar "Certificar Pruebas Eléctricas".
+  var electricalLabels_ = { TTR: 'TTR', RESISTENCIA_DEVANADOS: 'Devanados', AISLAMIENTO: 'Aislamiento' };
+  var electricalScope = {
+    TTR: t.ttr_ofertado !== false,
+    RESISTENCIA_DEVANADOS: t.resistencia_devanados_ofertado !== false,
+    AISLAMIENTO: t.aislamiento_ofertado !== false
+  };
+  var electricalCertified = { TTR: false, RESISTENCIA_DEVANADOS: false, AISLAMIENTO: false };
+  state.currentTests.forEach(function (test) {
+    if (test.test_type in electricalCertified && (test.estado_certificacion || 'Certificada') === 'Certificada') {
+      electricalCertified[test.test_type] = true;
+    }
+  });
+  var requiredElectricalTypes = Object.keys(electricalScope).filter(function (k) { return electricalScope[k]; });
+  requiredElectricalTypes.forEach(function (type) {
+    var done = electricalCertified[type];
+    badges.push('<span class="pill ' + (done ? 'success' : 'neutral') + '">' + electricalLabels_[type] + (done ? ' ✓' : ' pendiente') + '</span>');
+  });
+
+  document.getElementById('detailBadges').innerHTML = badges.join('');
+
+  var certifyBtn = document.getElementById('certifyElectricalBtn');
+  // 2026-10-01, caso real en campo: el motivo de por qué este botón está
+  // deshabilitado solo vivía en el `title` (tooltip al pasar el mouse) —
+  // invisible en celular (sin hover) y fácil de no notar. Ahora también se
+  // muestra como texto fijo debajo del botón mientras falte algo, para que
+  // no quede la duda de "le doy certificar y no pasa nada".
+  var certifyHint = document.getElementById('certifyElectricalStatus');
+  var regenBtn = document.getElementById('regenerateElectricalBtn');
+  if (state.role === 'Tecnico') {
+    certifyBtn.hidden = true;
+    regenBtn.hidden = true;
+    if (certifyHint) certifyHint.hidden = true;
+  } else {
+    certifyBtn.hidden = false;
+    var allElectricalDone = requiredElectricalTypes.length > 0 && requiredElectricalTypes.every(function (k) { return electricalCertified[k]; });
+    var missingTypes = requiredElectricalTypes.filter(function (k) { return !electricalCertified[k]; });
+    // P1: con un informe vigente conocido de estas mismas pruebas, "Certificar"
+    // ya no aplica (no generaría nada) y se ofrece "Regenerar" como acción aparte.
+    var knownVigente = allElectricalDone ? knownElectricalVigente_() : null;
+    certifyBtn.disabled = !allElectricalDone || !!knownVigente;
+    regenBtn.hidden = !knownVigente;
+    regenBtn.disabled = false;
+    certifyBtn.title = requiredElectricalTypes.length === 0
+      ? 'Este equipo no tiene pruebas eléctricas marcadas como ofertadas — revisa "Editar equipo"'
+      : (knownVigente ? 'Ya existe un informe vigente (' + electricalReportLabel_(knownVigente) + ') de estas pruebas — usa "Regenerar informe eléctrico" para generar uno nuevo'
+        : (allElectricalDone ? 'Genera el informe eléctrico consolidado con las pruebas ofertadas' : 'Faltan pruebas ofertadas por certificar'));
+    if (certifyHint) {
+      if (requiredElectricalTypes.length === 0) {
+        setStatus_(certifyHint, 'Este equipo no tiene pruebas eléctricas marcadas como ofertadas — revisa "Editar equipo".', false, true);
+      } else if (!allElectricalDone) {
+        var missingLabels = missingTypes.map(function (k) { return electricalLabels_[k]; }).join(', ');
+        setStatus_(certifyHint, 'Falta certificar individualmente en "Historial de pruebas": ' + missingLabels + ' — ya fue enviada, solo falta que un Supervisor/Administrador la certifique ahí antes de poder certificar el combinado.', false, true);
+      } else if (knownVigente) {
+        setStatus_(certifyHint, 'Informe eléctrico vigente ' + electricalReportLabel_(knownVigente) + ' de estas pruebas. Para generar uno nuevo usa "Regenerar informe eléctrico" (pide un motivo).', true);
+      } else {
+        certifyHint.hidden = true;
+      }
+    }
+  }
+
+  var cfg = t.tap_config || {};
+  document.getElementById('detailSpecGrid').innerHTML = [
+    ['Tensión primaria', fmtVoltage_(t.hv_nominal_voltage)],
+    ['Tensión secundaria', fmtVoltage_(t.lv_nominal_voltage)],
+    ['Potencia nominal', t.rated_power_kva ? (t.rated_power_kva + ' kVA') : '—'],
+    ['Año de fabricación', t.manufacture_year || '—'],
+    ['Refrigeración', t.cooling_type || '—'],
+    ['Impedancia', t.impedance_percent ? (t.impedance_percent + ' %') : '—'],
+    ['Tipo de aislamiento', escapeHtml_(t.insulation_type || '—')],
+    ['Material devanado AT', escapeHtml_(t.at_devanado_material || '—')],
+    ['Material devanado BT', escapeHtml_(t.bt_devanado_material || '—')],
+    ['TAPs configurados', (cfg.positions || []).length],
+    ['Posición TAP nominal (fábrica)', t.posicion_tap_nominal || ('Central (' + (cfg.neutralPosition || '—') + ')')],
+    ['Posición actual del conmutador', t.posicion_actual_tap || 'Igual al nominal'],
+    ['Paso por TAP', cfg.stepPercentage != null ? (cfg.stepPercentage + ' %') : '—'],
+    ['Foto de placa', t.plate_photo_url ? ('<a href="' + t.plate_photo_url + '" target="_blank" rel="noopener">Ver foto</a>') : '—']
+  ].map(function (pair) {
+    return '<div class="cell"><div class="k">' + pair[0] + '</div><div class="v">' + pair[1] + '</div></div>';
+  }).join('');
+
+  document.getElementById('detailSpecialBanner').hidden = !usesCustomMatrix();
+
+  renderYearlyBehaviorChart_();
+
+  var histBody = document.getElementById('testHistoryRows');
+  if (state.currentTests.length === 0) {
+    histBody.innerHTML = '<tr><td colspan="7" class="empty-note">Aún no hay pruebas registradas para este transformador.</td></tr>';
+  } else {
+    histBody.innerHTML = state.currentTests.slice().reverse().map(function (test) {
+      var links = [];
+      if (test.report_url) links.push('<a href="' + test.report_url + '" target="_blank" rel="noopener" onclick="event.stopPropagation()">Informe</a>');
+      if (test.attachment_url) links.push('<a href="' + test.attachment_url + '" target="_blank" rel="noopener" onclick="event.stopPropagation()">Evidencia</a>');
+      var estadoCert = test.estado_certificacion || 'Certificada';
+      var certCell = '<span class="pill ' + estadoCertificacionPillClass_(estadoCert) + '">' + escapeHtml_(estadoCert) + '</span>';
+      if (estadoCert === 'Borrador') {
+        certCell += ' <button type="button" class="pill neutral pill-btn" title="Editar borrador" onclick="event.stopPropagation(); handleEditTestDraft_(\'' + test.id + '\')">Editar</button>';
+        if (state.role !== 'Tecnico') {
+          certCell += ' <button type="button" class="pill success pill-btn" title="Certificar" onclick="event.stopPropagation(); handleCertifyTest_(\'' + test.id + '\')">Certificar</button>' +
+            ' <button type="button" class="pill danger pill-btn" title="Rechazar" onclick="event.stopPropagation(); handleRejectTest_(\'' + test.id + '\')">Rechazar</button>';
+        }
+      }
+      return '<tr class="rowlink" onclick="openTestDetail_(\'' + test.id + '\')">' +
+        '<td>' + fmtDate_(test.created_at) + '</td>' +
+        '<td>' + escapeHtml_(test.test_type) + '</td>' +
+        '<td>' + escapeHtml_(test.instrument_used || '—') + '</td>' +
+        '<td>' + escapeHtml_(formatTestedBy_(test)) + '</td>' +
+        '<td><span class="pill ' + verdictPillClass_(test.verdict) + '">' + escapeHtml_(test.verdict) + '</span></td>' +
+        '<td>' + certCell + '</td>' +
+        '<td>' + (links.length ? links.join(' · ') : '—') + '</td>' +
+        '</tr>';
+    }).join('');
+  }
+}
+
+// ---------------------------------------------------------------
+// Comportamiento anual del equipo — gráficas simples en SVG propio (sin
+// librería de gráficas, mismo criterio que el resto de la app, que hasta
+// ahora solo usaba tablas para sus KPIs). Todo se calcula en el cliente a
+// partir de state.currentTests, ya cargado completo (con calculated_results)
+// por openTransformer — no hace falta ninguna llamada nueva al backend.
+// Solo cuentan las pruebas Certificadas: una en Borrador o Rechazada todavía
+// no es un resultado válido para la tendencia histórica del equipo.
+// ---------------------------------------------------------------
+
+function renderYearlyBehaviorChart_() {
+  var container = document.getElementById('yearlyBehaviorBody');
+  if (!container) return;
+
+  var relevant = state.currentTests.filter(function (t) {
+    return (t.estado_certificacion || 'Certificada') === 'Certificada' &&
+      (t.test_type === 'AISLAMIENTO' || t.test_type === 'ACEITE_DIELECTRICO');
+  });
+  if (relevant.length === 0) {
+    container.innerHTML = '<p class="empty-note">Aún no hay pruebas certificadas de Resistencia de aislamiento o Aceite dieléctrico para mostrar una tendencia.</p>';
+    return;
+  }
+
+  var byYear = {};
+  relevant.forEach(function (t) {
+    var year = new Date(t.created_at).getFullYear();
+    if (!byYear[year]) byYear[year] = [];
+    byYear[year].push(t);
+  });
+  var years = Object.keys(byYear).map(Number).sort(function (a, b) { return a - b; });
+
+  var html = '';
+
+  var insulationTrend = computeYearlyInsulationTrend_(byYear, years);
+  if (insulationTrend) {
+    var comboColors = { 'AT-BT': 'var(--accent)', 'AT-Tierra': 'var(--danger)', 'BT-Tierra': 'var(--warning)' };
+    var comboKeys = ['AT-BT', 'AT-Tierra', 'BT-Tierra'];
+    html += '<div class="yearly-chart-block">' +
+      '<div class="yearly-chart-title">Resistencia de aislamiento — DAR por combinación de devanado</div>' +
+      buildLineChartSvg_(years, comboKeys.map(function (c) { return { label: c, color: comboColors[c], values: insulationTrend.dar[c] }; })) +
+      '</div>';
+    html += '<div class="yearly-chart-block">' +
+      '<div class="yearly-chart-title">Resistencia de aislamiento — IP por combinación de devanado</div>' +
+      buildLineChartSvg_(years, comboKeys.map(function (c) { return { label: c, color: comboColors[c], values: insulationTrend.ip[c] }; })) +
+      '</div>';
+  }
+
+  var oilTrend = computeYearlyOilTrend_(byYear, years);
+  if (oilTrend) {
+    html += '<div class="yearly-chart-block">' +
+      '<div class="yearly-chart-title">Aceite dieléctrico — rigidez dieléctrica promedio por año (mínimo aceptado 30 kV)</div>' +
+      buildLineChartSvg_(years, [{ label: 'Rigidez dieléctrica (kV)', color: 'var(--accent)', values: oilTrend.rigidez }]) +
+      '</div>';
+    html += '<div class="yearly-chart-block">' +
+      '<div class="yearly-chart-title">Aceite dieléctrico — número de acidez promedio por año (máximo aceptado 0.15 mg KOH/g)</div>' +
+      buildLineChartSvg_(years, [{ label: 'Número de acidez (mg KOH/g)', color: 'var(--danger)', values: oilTrend.acidez }]) +
+      '</div>';
+  }
+
+  container.innerHTML = html || '<p class="empty-note">Aún no hay pruebas certificadas de Resistencia de aislamiento o Aceite dieléctrico para mostrar una tendencia.</p>';
+}
+
+function average_(values) {
+  return values.reduce(function (a, b) { return a + b; }, 0) / values.length;
+}
+
+/** Series por combinación de devanado (AT-BT, AT-Tierra, BT-Tierra), NO
+ *  promediadas entre sí — promediarlas escondería cuál combinación en
+ *  particular se está degradando, que es justo el dato que interesa ver.
+ *  Un punto por año y por combinación: el promedio del DAR (y por separado
+ *  del IP) de esa combinación entre las pruebas de Aislamiento certificadas
+ *  de ese año (normalmente una sola prueba por año, pero promedia igual si
+ *  hubo más de una). */
+function computeYearlyInsulationTrend_(byYear, years) {
+  var combos = ['AT-BT', 'AT-Tierra', 'BT-Tierra'];
+  var dar = {}, ip = {};
+  combos.forEach(function (c) { dar[c] = {}; ip[c] = {}; });
+  var any = false;
+  years.forEach(function (y) {
+    var darPerCombo = {}, ipPerCombo = {};
+    combos.forEach(function (c) { darPerCombo[c] = []; ipPerCombo[c] = []; });
+    byYear[y].forEach(function (t) {
+      if (t.test_type !== 'AISLAMIENTO') return;
+      var calc = t.calculated_results;
+      if (!calc || !calc.measurements) return;
+      combos.forEach(function (c) {
+        var m = calc.measurements[c];
+        if (!m) return;
+        if (typeof m.dar === 'number' && !isNaN(m.dar)) darPerCombo[c].push(m.dar);
+        if (typeof m.ip === 'number' && !isNaN(m.ip)) ipPerCombo[c].push(m.ip);
+      });
+    });
+    combos.forEach(function (c) {
+      if (darPerCombo[c].length) { dar[c][y] = average_(darPerCombo[c]); any = true; } else { dar[c][y] = null; }
+      if (ipPerCombo[c].length) { ip[c][y] = average_(ipPerCombo[c]); any = true; } else { ip[c][y] = null; }
+    });
+  });
+  return any ? { dar: dar, ip: ip } : null;
+}
+
+/** Dos series por año (rigidez dieléctrica y número de acidez): los dos
+ *  indicadores clásicos de envejecimiento del aceite (la rigidez baja y la
+ *  acidez sube con el tiempo). Se leen de raw_readings (no de
+ *  calculated_results, que para Aceite solo guarda el veredicto de cada
+ *  sección, no los valores crudos) y solo de pruebas con la sección
+ *  Fisicoquímico activada — DGA/PCB no miden ninguno de los dos. */
+function computeYearlyOilTrend_(byYear, years) {
+  var rigidezValues = {}, acidezValues = {};
+  var any = false;
+  years.forEach(function (y) {
+    var rigidezPerTest = [], acidezPerTest = [];
+    byYear[y].forEach(function (t) {
+      if (t.test_type !== 'ACEITE_DIELECTRICO') return;
+      var raw = t.raw_readings;
+      if (!raw || !raw.fisicoquimico_realizado) return;
+      if (typeof raw.rigidez_dielectrica_kv === 'number' && !isNaN(raw.rigidez_dielectrica_kv)) rigidezPerTest.push(raw.rigidez_dielectrica_kv);
+      if (typeof raw.numero_acido_mg_koh_g === 'number' && !isNaN(raw.numero_acido_mg_koh_g)) acidezPerTest.push(raw.numero_acido_mg_koh_g);
+    });
+    if (rigidezPerTest.length) { rigidezValues[y] = average_(rigidezPerTest); any = true; } else { rigidezValues[y] = null; }
+    if (acidezPerTest.length) { acidezValues[y] = average_(acidezPerTest); any = true; } else { acidezValues[y] = null; }
+  });
+  return any ? { rigidez: rigidezValues, acidez: acidezValues } : null;
+}
+
+/** Línea(s) por año, con hasta un par de series (ej. DAR e IP de
+ *  Aislamiento). Un año sin dato para una serie simplemente no dibuja punto
+ *  ahí (no interpola, no fuerza 0). SVG dibujado a mano, sin librería. */
+function buildLineChartSvg_(years, lines) {
+  var W = Math.max(340, years.length * 80);
+  var H = 200;
+  // Margen izquierdo más ancho que antes: aquí van los números del eje Y —
+  // antes el valor de cada punto solo vivía en un <title> (tooltip al pasar
+  // el mouse), invisible en el celular de un técnico en campo (no hay hover
+  // en pantalla táctil). Ahora el valor queda escrito siempre, en el eje y
+  // junto a cada punto.
+  var chartTop = 24, chartBottom = 34, chartLeft = 40, chartRight = 14;
+  var chartH = H - chartTop - chartBottom;
+  var chartW = W - chartLeft - chartRight;
+
+  var allValues = [];
+  lines.forEach(function (line) {
+    years.forEach(function (y) { if (line.values[y] != null) allValues.push(line.values[y]); });
+  });
+  var maxVal = allValues.length ? Math.max.apply(null, allValues) : 1;
+  var minVal = allValues.length ? Math.min(0, Math.min.apply(null, allValues)) : 0;
+  if (maxVal === minVal) maxVal = minVal + 1;
+  // Un poco de aire arriba/abajo del rango real para que un punto en el
+  // máximo o el mínimo no quede pegado al borde ni tape su propia etiqueta.
+  var pad = (maxVal - minVal) * 0.12;
+  maxVal += pad;
+  minVal -= pad;
+
+  function xFor(i) { return years.length > 1 ? chartLeft + (i / (years.length - 1)) * chartW : chartLeft + chartW / 2; }
+  function yFor(v) { return chartTop + chartH - ((v - minVal) / (maxVal - minVal)) * chartH; }
+
+  var AXIS_TICKS = 4;
+  var axisSvg = '';
+  for (var tick = 0; tick <= AXIS_TICKS; tick++) {
+    var tickVal = minVal + (maxVal - minVal) * (tick / AXIS_TICKS);
+    var tickY = yFor(tickVal);
+    axisSvg += '<line x1="' + chartLeft + '" y1="' + tickY + '" x2="' + (chartLeft + chartW) + '" y2="' + tickY + '" stroke="var(--border)" stroke-width="1" stroke-dasharray="' + (tick === 0 ? '0' : '2,3') + '"/>' +
+      '<text x="' + (chartLeft - 6) + '" y="' + (tickY + 3.5) + '" text-anchor="end" font-size="10" fill="var(--text-faint)">' + tickVal.toFixed(2) + '</text>';
+  }
+
+  // Posición vertical de cada etiqueta de valor decidida por año, no por
+  // línea sola: cuando varias series quedan cerca en un año dado (ej. las 3
+  // combinaciones de Aislamiento convergiendo), se ordenan de arriba a abajo
+  // tal como se ven dibujadas y cada una recibe la siguiente posición de la
+  // secuencia — así nunca se superponen entre sí, sin importar el índice de
+  // línea ni cuántas líneas traiga el gráfico.
+  var LABEL_DY_SEQUENCE_ = [-9, 15, -26, 32, -43, 49];
+  var labelDyByYearIndex = years.map(function () { return {}; });
+  years.forEach(function (y, i) {
+    var present = [];
+    lines.forEach(function (line, lineIndex) {
+      if (line.values[y] != null) present.push({ lineIndex: lineIndex, yy: yFor(line.values[y]) });
+    });
+    present.sort(function (a, b) { return a.yy - b.yy; });
+    present.forEach(function (p, order) {
+      labelDyByYearIndex[i][p.lineIndex] = LABEL_DY_SEQUENCE_[order] != null ? LABEL_DY_SEQUENCE_[order] : (order % 2 === 0 ? -9 : 15);
+    });
+  });
+
+  var linesSvg = lines.map(function (line, lineIndex) {
+    var points = [];
+    var dots = '';
+    var valueLabels = '';
+    years.forEach(function (y, i) {
+      var v = line.values[y];
+      if (v == null) return;
+      var x = xFor(i), yy = yFor(v);
+      points.push(x + ',' + yy);
+      dots += '<circle cx="' + x + '" cy="' + yy + '" r="3.5" fill="' + line.color + '"><title>' + y + ': ' + v.toFixed(2) + '</title></circle>';
+      valueLabels += '<text x="' + x + '" y="' + (yy + labelDyByYearIndex[i][lineIndex]) + '" text-anchor="middle" font-size="11" font-weight="600" fill="' + line.color + '">' + v.toFixed(2) + '</text>';
+    });
+    var poly = points.length > 1 ? '<polyline points="' + points.join(' ') + '" fill="none" stroke="' + line.color + '" stroke-width="2"/>' : '';
+    return poly + dots + valueLabels;
+  }).join('');
+
+  var yearLabels = years.map(function (y, i) {
+    return '<text x="' + xFor(i) + '" y="' + (H - 12) + '" text-anchor="middle" font-size="12" fill="var(--text)">' + y + '</text>';
+  }).join('');
+
+  var legend = '<div class="yearly-chart-legend">' + lines.map(function (line) {
+    return '<span><i style="background:' + line.color + '"></i>' + escapeHtml_(line.label) + '</span>';
+  }).join('') + '</div>';
+
+  return '<svg viewBox="0 0 ' + W + ' ' + H + '" style="width:100%; max-width:' + W + 'px; height:auto; display:block;">' + axisSvg + linesSvg + yearLabels + '</svg>' + legend;
+}
+
+/** Solo Supervisor/Administrador (el backend también lo exige). Genera el
+ *  PDF/informe combinado solo ahora, al certificar. */
+/** Guard lógico compartido por las 2 certificaciones: se toma ANTES del
+ *  `confirm()` (un 2º clic rápido ya encuentra el flag puesto) y se libera en
+ *  `.then` final, que corre tanto en éxito como en error. No depende del
+ *  `disabled` visual, que se aplica aparte y solo como apoyo. */
+var certifyInFlight_ = false;
+
+function setCertifyButtonsDisabled_(disabled) {
+  var btns = document.querySelectorAll('#certifyElectricalBtn, #regenerateElectricalBtn, button[title="Certificar"], button[title="Rechazar"]');
+  for (var i = 0; i < btns.length; i++) btns[i].disabled = disabled;
+}
+
+/** P1 (2026-10-12) — informe eléctrico vigente CONOCIDO por esta sesión. El
+ *  backend identifica la operación por la huella (IDs de pruebas
+ *  Certificadas); `listDocuments_` aún no expone estado/huella, así que el
+ *  frontend solo sabe que existe un informe vigente de estas pruebas cuando el
+ *  propio backend se lo dijo: `already_exists` al certificar, o el informe que
+ *  acaba de generar/regenerar. Se invalida solo si cambia el equipo o el
+ *  conjunto de pruebas eléctricas Certificadas (otro ciclo = otra huella).
+ *  "Regenerar" solo se ofrece con un vigente conocido; el backend valida igual. */
+var electricalVigente_ = null;
+
+function electricalCertifiedSignature_() {
+  return state.currentTests.filter(function (t) {
+    return (t.test_type === 'TTR' || t.test_type === 'RESISTENCIA_DEVANADOS' || t.test_type === 'AISLAMIENTO') &&
+      (t.estado_certificacion || 'Certificada') === 'Certificada';
+  }).map(function (t) { return t.id; }).sort().join(',');
+}
+
+function knownElectricalVigente_() {
+  var v = electricalVigente_;
+  if (!v || v.trfId !== state.currentTransformerId || v.sig !== electricalCertifiedSignature_()) return null;
+  return v;
+}
+
+function rememberElectricalVigente_(data, trfId, sig) {
+  electricalVigente_ = { trfId: trfId, sig: sig, report_id: data.report_id, consecutivo: data.consecutivo, report_url: data.report_url };
+}
+
+function electricalReportLabel_(v) {
+  return v && v.consecutivo ? 'N° ' + v.consecutivo : 'vigente';
+}
+
+/** Pregunta al backend (`getElectricalReportStatus`, solo lectura) cuál es el
+ *  informe Vigente del CICLO ACTUAL de pruebas — el backend lo resuelve con la
+ *  misma huella que usa al certificar/regenerar; el frontend no la calcula.
+ *  Solo Supervisor/Administrador: el backend responde 403 al Técnico y
+ *  `callApi` trata cualquier 403 como sesión inválida, así que a un Técnico ni
+ *  siquiera se le consulta. Si la consulta falla NO se inventa ningún estado:
+ *  queda lo ya conocido (la guarda por firma de pruebas sigue aplicando) y la
+ *  recuperación de siempre (Certificar → `already_exists`). Solo re-renderiza si
+ *  el vigente conocido cambió, para no pisar el mensaje que acaba de mostrar
+ *  un manejador de certificar/regenerar. */
+var electricalStatusReq_ = 0;
+
+function refreshElectricalReportStatus_() {
+  if (state.role !== 'Supervisor' && state.role !== 'Administrador') return Promise.resolve();
+  var trfId = state.currentTransformerId;
+  if (!trfId) return Promise.resolve();
+  var sig = electricalCertifiedSignature_();
+  var reqId = ++electricalStatusReq_;
+  return callApi('getElectricalReportStatus', 'GET', { transformer_id: trfId })
+    .then(function (st) {
+      // Respuesta vieja (otra consulta posterior, otro equipo o pruebas que
+      // cambiaron mientras tanto): se descarta.
+      if (reqId !== electricalStatusReq_ || state.currentTransformerId !== trfId || sig !== electricalCertifiedSignature_()) return;
+      var prevId = electricalVigente_ ? electricalVigente_.report_id : null;
+      if (st && st.vigente && st.vigente.report_id) {
+        rememberElectricalVigente_(st.vigente, trfId, sig);
+      } else {
+        electricalVigente_ = null; // el backend confirma: no hay informe de este ciclo
+      }
+      var newId = electricalVigente_ ? electricalVigente_.report_id : null;
+      if (prevId !== newId) renderDetail();
+    })
+    .catch(function () { /* sin estado inventado: se conserva lo conocido */ });
+}
+
+/** La certificación ya quedó confirmada por el backend, pero no se pudo
+ *  refrescar la vista. Se conserva el estado de éxito y se avisa aparte. */
+function showCertifiedRefreshFailed_(statusEl, certifiedLabel) {
+  setStatus_(statusEl, certifiedLabel + '. No se pudo actualizar la pantalla: vuelve a abrir el equipo para ver el estado al día.', true);
+  showToast_(certifiedLabel + ', pero no se pudo actualizar la pantalla', 'warning', 6000);
+}
+
+function handleCertifyTest_(testId) {
+  if (certifyInFlight_) return;
+  certifyInFlight_ = true;
+  if (!confirm('¿Certificar esta prueba? Se generará el informe/PDF correspondiente.')) {
+    certifyInFlight_ = false;
+    return;
+  }
+  var status = document.getElementById('certifyElectricalStatus');
+  setCertifyButtonsDisabled_(true);
+  setStatus_(status, 'Certificando prueba… se está generando el informe, puede tardar unos segundos.', false);
+
+  // `certified` se pone en true apenas el backend confirma la certificación:
+  // un fallo POSTERIOR (refresco de la vista) no es un fallo de certificación.
+  var certified = false;
+  Promise.resolve()
+    .then(function () { return callApi('certifyTest', 'POST', { id: testId }); })
+    .then(function () {
+      certified = true;
+      return callApi('listTests', 'GET', { transformer_id: state.currentTransformerId });
+    })
+    .then(function (tests) {
+      state.currentTests = tests || [];
+      saveDraft_('ah_cache_tests_' + state.currentTransformerId, state.currentTests);
+      renderDetail();
+      showToast_('Prueba certificada', 'success');
+    })
+    .catch(function (err) {
+      if (certified) {
+        // Los botones quedan deshabilitados: la vista sigue desactualizada y
+        // no debe ofrecer certificar de nuevo algo que ya se certificó.
+        showCertifiedRefreshFailed_(status, 'Prueba certificada');
+        return;
+      }
+      setCertifyButtonsDisabled_(false);
+      if (err && (err.status === 402 || err.status === 403)) { setStatus_(status, '', false); return; }
+      var msg = (err && err.message) || 'No se pudo certificar la prueba.';
+      setStatus_(status, 'No se pudo certificar la prueba: ' + msg, false, true);
+      showToast_('No se pudo certificar la prueba', 'error');
+    })
+    .then(function () { certifyInFlight_ = false; });
+}
+
+/** "Certificar Pruebas Eléctricas" — UNA sola certificación por trabajo, no
+ *  una por cada tipo de prueba (2026-09-12). El backend valida que todas
+ *  las pruebas ofertadas para este equipo (ttr_ofertado/
+ *  resistencia_devanados_ofertado/aislamiento_ofertado) estén Certificada
+ *  antes de generar el PDF consolidado; si falta alguna, devuelve 400 con
+ *  el detalle — se muestra tal cual, no se reintenta ni se adivina. */
+function handleCertifyElectricalReport_() {
+  if (certifyInFlight_) return;
+  certifyInFlight_ = true;
+  if (!confirm('¿Certificar Pruebas Eléctricas de este equipo? Se generará un único informe consolidado con las pruebas ofertadas.')) {
+    certifyInFlight_ = false;
+    return;
+  }
+  var status = document.getElementById('certifyElectricalStatus');
+  setCertifyButtonsDisabled_(true);
+  setStatus_(status, 'Certificando… generando el informe consolidado, puede tardar unos segundos.', false);
+
+  // Ver nota en handleCertifyTest_: separa fallo real de certificación de un
+  // fallo posterior al refrescar el equipo (`getTransformer`).
+  var certified = false;
+  // P1: el backend responde `already_exists` (200) cuando ya hay un informe
+  // vigente de esta misma operación — en ese caso NO se generó nada y no debe
+  // mostrarse un "informe generado".
+  var alreadyExists = false;
+  var certifiedTrfId = state.currentTransformerId;
+  var certifiedSig = electricalCertifiedSignature_();
+  Promise.resolve()
+    .then(function () { return callApi('certifyElectricalReport', 'POST', { transformer_id: state.currentTransformerId }); })
+    .then(function (data) {
+      certified = true;
+      alreadyExists = !!(data && data.already_exists);
+      if (data && data.report_id) rememberElectricalVigente_(data, certifiedTrfId, certifiedSig);
+      return callApi('getTransformer', 'GET', { id: state.currentTransformerId });
+    })
+    .then(function (transformer) {
+      state.currentTransformer = transformer;
+      saveDraft_('ah_cache_transformer_' + state.currentTransformerId, state.currentTransformer);
+      renderDetail();
+      if (alreadyExists) {
+        setStatus_(status, 'Ya existe un informe vigente (' + electricalReportLabel_(knownElectricalVigente_()) + ') de estas pruebas — no se generó otro. Para uno nuevo usa "Regenerar informe eléctrico".', true);
+        showToast_('Ya existe un informe vigente — no se generó otro', 'warning');
+      } else {
+        setStatus_(status, 'Pruebas Eléctricas certificadas — informe generado.', true);
+        showToast_('Informe eléctrico consolidado generado', 'success');
+      }
+      refreshElectricalReportStatus_();
+    })
+    .catch(function (err) {
+      if (certified) {
+        showCertifiedRefreshFailed_(status, alreadyExists ? 'Ya existe un informe vigente de estas pruebas (no se generó otro)' : 'Pruebas Eléctricas certificadas — informe generado');
+        return;
+      }
+      setCertifyButtonsDisabled_(false);
+      if (err && (err.status === 402 || err.status === 403)) { setStatus_(status, '', false); return; }
+      setStatus_(status, 'No se pudo certificar Pruebas Eléctricas: ' + ((err && err.message) || 'error desconocido'), false, true);
+      showToast_('No se pudo certificar Pruebas Eléctricas', 'error');
+    })
+    .then(function () { certifyInFlight_ = false; });
+}
+
+/** Regeneración EXPLÍCITA del informe eléctrico (P1, 2026-10-12) — acción
+ *  separada de Certificar: genera un informe nuevo (consecutivo nuevo) y el
+ *  backend marca el anterior como Reemplazado. Solo se ofrece con un vigente
+ *  conocido de estas pruebas (`knownElectricalVigente_`), a Supervisor/
+ *  Administrador (el backend valida rol y motivo igual), y SIEMPRE con un
+ *  motivo no vacío. El backend lee el motivo de `reason`; se envía también
+ *  `regen_reason` (nombre de la columna en DOCUMENTOS). */
+function openRegenerateReportModal_() {
+  if (state.role === 'Tecnico') return;
+  var v = knownElectricalVigente_();
+  if (!v) {
+    setStatus_(document.getElementById('certifyElectricalStatus'), 'No hay un informe vigente de estas pruebas para regenerar — usa Certificar Pruebas Eléctricas.', false, true);
+    renderDetail();
+    return;
+  }
+  document.getElementById('regenerateReportInfo').textContent =
+    'Se generará un informe NUEVO (consecutivo nuevo) y el informe ' + electricalReportLabel_(v) + ' quedará como Reemplazado; no se borra. Indica por qué se regenera.';
+  document.getElementById('regenerateReason').value = '';
+  document.getElementById('regenerateReportSubmit').disabled = false;
+  setStatus_(document.getElementById('regenerateReportStatus'), '', false);
+  document.getElementById('regenerateReportModal').classList.add('open');
+  document.getElementById('regenerateReportModalBackdrop').classList.add('open');
+  document.getElementById('regenerateReason').focus();
+}
+
+function closeRegenerateReportModal_(force) {
+  // Mientras se genera el informe el modal no se cierra (el resultado lo
+  // muestra esta misma pantalla); `force` lo cierra al terminar o al perder sesión.
+  if (certifyInFlight_ && !force) return;
+  document.getElementById('regenerateReportModal').classList.remove('open');
+  document.getElementById('regenerateReportModalBackdrop').classList.remove('open');
+}
+
+function handleRegenerateReportSubmit_(e) {
+  e.preventDefault();
+  if (certifyInFlight_) return;
+  if (state.role === 'Tecnico') return;
+  var modalStatus = document.getElementById('regenerateReportStatus');
+  var pageStatus = document.getElementById('certifyElectricalStatus');
+  var submitBtn = document.getElementById('regenerateReportSubmit');
+  var reason = document.getElementById('regenerateReason').value.trim();
+  if (!reason) {
+    setStatus_(modalStatus, 'El motivo de la regeneración es obligatorio.', false, true);
+    return;
+  }
+  if (!knownElectricalVigente_()) {
+    closeRegenerateReportModal_(true);
+    setStatus_(pageStatus, 'No hay un informe vigente de estas pruebas para regenerar — usa Certificar Pruebas Eléctricas.', false, true);
+    renderDetail();
+    return;
+  }
+
+  certifyInFlight_ = true;
+  var trfId = state.currentTransformerId;
+  var sig = electricalCertifiedSignature_();
+  submitBtn.disabled = true;
+  setCertifyButtonsDisabled_(true);
+  setStatus_(modalStatus, 'Regenerando… se está generando el informe, puede tardar unos segundos.', false);
+
+  var regenerated = false;
+  var regenData = null;
+  callApi('certifyElectricalReport', 'POST', { transformer_id: trfId, regenerate: true, reason: reason, regen_reason: reason })
+    .then(function (data) {
+      regenerated = true;
+      regenData = data || {};
+      if (regenData.report_id) rememberElectricalVigente_(regenData, trfId, sig);
+      return callApi('getTransformer', 'GET', { id: trfId });
+    })
+    .then(function (transformer) {
+      closeRegenerateReportModal_(true);
+      if (state.currentTransformerId === trfId) {
+        state.currentTransformer = transformer;
+        saveDraft_('ah_cache_transformer_' + trfId, transformer);
+        renderDetail();
+      }
+      setStatus_(pageStatus, 'Informe eléctrico regenerado' + (regenData.consecutivo ? ' — N° ' + regenData.consecutivo : '') + '. El anterior quedó como Reemplazado.', true);
+      showToast_('Informe eléctrico regenerado', 'success');
+      if (regenData.replace_warning) showToast_(regenData.replace_warning, 'warning', 7000);
+      refreshElectricalReportStatus_();
+    })
+    .catch(function (err) {
+      if (regenerated) {
+        // El informe nuevo ya existe; falló solo el refresco de la pantalla.
+        closeRegenerateReportModal_(true);
+        showCertifiedRefreshFailed_(pageStatus, 'Informe eléctrico regenerado');
+        if (regenData && regenData.replace_warning) showToast_(regenData.replace_warning, 'warning', 7000);
+        return;
+      }
+      submitBtn.disabled = false;
+      if (err && (err.status === 402 || err.status === 403)) {
+        // callApi ya devolvió al login (sesión) o mostró suspensión.
+        closeRegenerateReportModal_(true);
+        setStatus_(modalStatus, '', false);
+        return;
+      }
+      var msg = (err && err.message) || 'error desconocido';
+      if (err && err.status === 400 && /No hay un informe vigente/i.test(msg)) {
+        // El backend no reconoce un vigente de estas pruebas: se olvida el
+        // conocido y se indica el camino correcto (Certificar), con su texto real.
+        electricalVigente_ = null;
+        closeRegenerateReportModal_(true);
+        renderDetail();
+        setStatus_(pageStatus, msg, false, true);
+        showToast_('No hay un informe vigente para regenerar', 'error');
+        return;
+      }
+      // Error real del backend: se muestra tal cual y el modal sigue abierto
+      // para reintentar (el motivo escrito se conserva).
+      renderDetail();
+      setStatus_(modalStatus, 'No se pudo regenerar el informe: ' + msg, false, true);
+      showToast_('No se pudo regenerar el informe', 'error');
+    })
+    .then(function () { certifyInFlight_ = false; });
+}
+
+/** Informe de Historial de Pruebas (2026-09-29) — a diferencia de
+ *  "Certificar Pruebas Eléctricas", no certifica nada nuevo: solo agrega en
+ *  un PDF las pruebas YA certificadas de este equipo a través de los años
+ *  (mismas tendencias del panel "Comportamiento anual" de arriba, más TTR/
+ *  Resistencia de Devanados en el TAP nominal, que no existían en pantalla
+ *  todavía). Por eso no hay chequeo de rol acá ni en el backend — cualquier
+ *  usuario que puede ver el detalle del equipo puede generarlo. */
+function handleGenerateYearlyHistoryReport_() {
+  if (!confirm('¿Generar el informe de historial de pruebas de este equipo? Incluye todas las pruebas certificadas a través de los años.')) return;
+  var btn = document.getElementById('generateHistoryReportBtn');
+  if (btn) { btn.disabled = true; btn.textContent = 'Generando…'; }
+
+  callApi('generateYearlyHistoryReport', 'POST', { transformer_id: state.currentTransformerId })
+    .then(function (data) {
+      if (data && data.report_url) window.open(data.report_url, '_blank');
+      showToast_('Informe de historial generado', 'success');
+    })
+    .catch(function (err) {
+      if (err && (err.status === 402 || err.status === 403)) return;
+      alert((err && err.message) || 'No se pudo generar el informe de historial.');
+    })
+    .finally(function () {
+      if (btn) { btn.disabled = false; btn.textContent = 'Generar informe de historial'; }
+    });
+}
+
+/** Rechazo terminal: el registro permanece (nunca se borra), pero nunca
+ *  genera PDF ni entra al informe combinado. */
+function handleRejectTest_(testId) {
+  if (!confirm('¿Rechazar esta prueba? Quedará registrada como rechazada de forma permanente.')) return;
+  callApi('rejectTest', 'POST', { id: testId })
+    .then(function () {
+      return callApi('listTests', 'GET', { transformer_id: state.currentTransformerId });
+    })
+    .then(function (tests) {
+      state.currentTests = tests || [];
+      saveDraft_('ah_cache_tests_' + state.currentTransformerId, state.currentTests);
+      renderDetail();
+    })
+    .catch(function (err) { alert(err.message || 'No se pudo rechazar la prueba.'); });
+}
+
+/** Un Borrador no se descarta y se vuelve a digitar desde cero: se reabre el
+ *  formulario del tipo correspondiente con sus lecturas ya cargadas, para
+ *  seguir sumando datos (caso real: varios TAPs de TTR medidos a lo largo de
+ *  varias sesiones) o corregir un dato antes de que un Supervisor/
+ *  Administrador lo certifique o lo rechace. Al guardar, submitTtr/
+ *  submitWinding/submitInsulation/submitOil detectan state.editingDraftTestId
+ *  y llaman updateTestDraft en vez de crear una prueba nueva. */
+function handleEditTestDraft_(testId) {
+  var test = state.currentTests.filter(function (t) { return t.id === testId; })[0];
+  if (!test) return;
+  if ((test.estado_certificacion || 'Certificada') !== 'Borrador') return;
+
+  var raw = test.raw_readings || {};
+  state.editingDraftTestId = testId;
+  state.editingTestType = test.test_type;
+
+  if (test.test_type === 'TTR') {
+    var ttrLocal = loadDraft_('ah_draft_ttr_' + state.currentTransformerId);
+    if (ttrLocal && ttrLocal.v === 2 && ttrLocal.testId === testId && ttrLocal.readings) {
+      state.ttr.readings = ttrLocal.readings; state.ttr.observaciones = ttrLocal.observaciones || ''; state.ttr.sync = 'local';
+    } else {
+      state.ttr.readings = JSON.parse(JSON.stringify(raw.measurements || {})); state.ttr.observaciones = raw.observaciones || ''; state.ttr.sync = 'sincronizado';
+    }
+    Object.keys(state.ttr.readings).forEach(function (tp) { ttrEnsureTap_(tp); });
+    state.ttr.currentTap = ttrFirstTapWithData_() || suggestedStartingTap_();
+    showView('ttr-form');
+    document.getElementById('ttrVoltage').value = raw.testVoltageV != null ? String(raw.testVoltageV).replace('.', ',') : '';
+    document.getElementById('ttrInstrument').value = test.instrument_used || '';
+  } else if (test.test_type === 'RESISTENCIA_DEVANADOS') {
+    state.wr.readings = {};
+    (raw.measurements || []).forEach(function (m) {
+      state.wr.readings[m.tapPosition] = { windingTemperatureC: m.windingTemperatureC, phases: m.phases };
+    });
+    var wrTaps = Object.keys(state.wr.readings).map(Number).sort(function (a, b) { return a - b; });
+    state.wr.currentTap = wrTaps.length ? wrTaps[0] : null;
+    state.wr.secondary = raw.secondary ? { windingTemperatureC: raw.secondary.windingTemperatureC, phases: raw.secondary.phases } : defaultWrSecondary_();
+    // Editando un borrador ya enviado: nunca restringir a un solo TAP aunque
+    // tenga solo uno — el técnico podría querer agregar más al corregirlo.
+    state.wr.scope = 'all';
+    state.wr.resistanceUnitPrimary = 'ohm';
+    state.wr.resistanceUnitSecondary = 'ohm';
+    showView('winding-form');
+    syncWrScopeUI_();
+    document.getElementById('wrInstrument').value = test.instrument_used || '';
+  } else if (test.test_type === 'AISLAMIENTO') {
+    state.insulation = {
+      windingTemperatureC: raw.windingTemperatureC != null ? raw.windingTemperatureC : 20,
+      combinations: ensureInsulationCombinationsShape_(JSON.parse(JSON.stringify(raw.measurements || defaultInsulationCombinations_())))
+    };
+    if (raw.metodo) state.insulation.metodo = raw.metodo;
+    if (raw.tension_prueba_v) state.insulation.tension_prueba_v = raw.tension_prueba_v;
+    showView('insulation-form');
+    document.getElementById('insulationInstrument').value = test.instrument_used || '';
+  } else if (test.test_type === 'ACEITE_DIELECTRICO') {
+    state.oil = {
+      sampleBy: raw.sample_taken_by || '',
+      sampleDate: raw.sample_date || '',
+      temperatura_aceite_c: raw.temperatura_aceite_c != null ? raw.temperatura_aceite_c : null,
+      humedad_relativa_pct: raw.humedad_relativa_pct != null ? raw.humedad_relativa_pct : null,
+      temperatura_laboratorio_c: raw.temperatura_laboratorio_c != null ? raw.temperatura_laboratorio_c : null,
+      fisicoquimico_realizado: !!raw.fisicoquimico_realizado,
+      dga_realizado: !!raw.dga_realizado,
+      pcb_realizado: !!raw.pcb_realizado,
+      agua_ppm: raw.agua_ppm != null ? raw.agua_ppm : null,
+      rigidez_dielectrica_kv: raw.rigidez_dielectrica_kv != null ? raw.rigidez_dielectrica_kv : null,
+      tension_interfacial_dinas_cm: raw.tension_interfacial_dinas_cm != null ? raw.tension_interfacial_dinas_cm : null,
+      numero_acido_mg_koh_g: raw.numero_acido_mg_koh_g != null ? raw.numero_acido_mg_koh_g : null,
+      densidad_relativa: raw.densidad_relativa != null ? raw.densidad_relativa : null,
+      color_astm: raw.color_astm || '',
+      examen_visual: raw.examen_visual || '',
+      dga: {}, pcb: {}
+    };
+    OIL_DGA_GASES.forEach(function (g) { state.oil.dga[g.key] = raw[g.key] != null ? raw[g.key] : null; });
+    OIL_PCB_AROCLORES.forEach(function (key) { state.oil.pcb[key] = raw[key] != null ? raw[key] : null; });
+    showView('oil-form');
+    document.getElementById('oilSampleBy').value = state.oil.sampleBy || '';
+    document.getElementById('oilSampleDate').value = state.oil.sampleDate || '';
+    document.getElementById('oilTempAceite').value = state.oil.temperatura_aceite_c != null ? state.oil.temperatura_aceite_c : '';
+    document.getElementById('oilHumedadRelativa').value = state.oil.humedad_relativa_pct != null ? state.oil.humedad_relativa_pct : '';
+    document.getElementById('oilTempLaboratorio').value = state.oil.temperatura_laboratorio_c != null ? state.oil.temperatura_laboratorio_c : '';
+    document.getElementById('oilSectionFisicoquimico').checked = state.oil.fisicoquimico_realizado;
+    document.getElementById('oilBodyFisicoquimico').hidden = !state.oil.fisicoquimico_realizado;
+    document.getElementById('oilAgua').value = state.oil.agua_ppm != null ? state.oil.agua_ppm : '';
+    document.getElementById('oilRigidez').value = state.oil.rigidez_dielectrica_kv != null ? state.oil.rigidez_dielectrica_kv : '';
+    document.getElementById('oilTension').value = state.oil.tension_interfacial_dinas_cm != null ? state.oil.tension_interfacial_dinas_cm : '';
+    document.getElementById('oilAcidez').value = state.oil.numero_acido_mg_koh_g != null ? state.oil.numero_acido_mg_koh_g : '';
+    document.getElementById('oilDensidad').value = state.oil.densidad_relativa != null ? state.oil.densidad_relativa : '';
+    document.getElementById('oilColorAstm').value = state.oil.color_astm || '';
+    document.getElementById('oilExamenVisual').value = state.oil.examen_visual || '';
+    document.getElementById('oilSectionDga').checked = state.oil.dga_realizado;
+    document.getElementById('oilBodyDga').hidden = !state.oil.dga_realizado;
+    OIL_DGA_GASES.forEach(function (g) {
+      var el = document.getElementById('oilDga_' + g.key);
+      if (el) el.value = state.oil.dga[g.key] != null ? state.oil.dga[g.key] : '';
+    });
+    document.getElementById('oilSectionPcb').checked = state.oil.pcb_realizado;
+    document.getElementById('oilBodyPcb').hidden = !state.oil.pcb_realizado;
+    OIL_PCB_AROCLORES.forEach(function (key) {
+      var el = document.getElementById('oilPcb_' + key);
+      if (el) el.value = state.oil.pcb[key] != null ? state.oil.pcb[key] : '';
+    });
+    refreshOil();
+  }
+}
+
+/** Sale del modo edición sin guardar — el borrador queda tal como estaba en
+ *  el servidor (el borrador local del navegador sí quedó sobrescrito con
+ *  las lecturas que se estaban editando, pero eso no afecta lo guardado). */
+function cancelEditDraft_() {
+  // TTR: descartar también lo guardado en este dispositivo para que no reaparezca como una prueba nueva.
+  if (state.editingTestType === 'TTR') { clearDraft_('ah_draft_ttr_' + state.currentTransformerId); state.editingDraftTestId = null; state.editingTestType = null; resetTtrStateFromTransformer(); }
+  state.editingDraftTestId = null;
+  state.editingTestType = null;
+  renderDetail();
+  showView('detail');
+}
+
+// ---------------------------------------------------------------
+// Detalle de prueba (modal de solo lectura) — mismos datos crudos que
+// van al PDF (raw_readings/calculated_results), ya cargados en
+// state.currentTests desde openTransformer (listTests sin `light`) —
+// no hace falta ninguna llamada nueva al backend para esto.
+// ---------------------------------------------------------------
+
+var TEST_TYPE_LABELS_FRONT_ = {
+  TTR: 'TTR', RESISTENCIA_DEVANADOS: 'Resistencia de Devanados',
+  AISLAMIENTO: 'Resistencia de Aislamiento', ACEITE_DIELECTRICO: 'Aceite Dieléctrico'
+};
+
+function openTestDetail_(testId) {
+  var test = state.currentTests.filter(function (t) { return t.id === testId; })[0];
+  if (!test) return;
+  document.getElementById('testDetailModalTitle').textContent =
+    (TEST_TYPE_LABELS_FRONT_[test.test_type] || test.test_type) + ' · ' + fmtDate_(test.created_at);
+  document.getElementById('testDetailModalBody').innerHTML = renderTestDetailBody_(test);
+  document.getElementById('testDetailModal').classList.add('open');
+  document.getElementById('testDetailModalBackdrop').classList.add('open');
+}
+
+function closeTestDetailModal_() {
+  document.getElementById('testDetailModal').classList.remove('open');
+  document.getElementById('testDetailModalBackdrop').classList.remove('open');
+}
+
+/** Combina la cuenta con la que se inició sesión (tested_by, siempre) con el
+ *  nombre real que la persona escribió en el modal de "¿Cómo te llamas?"
+ *  (operador_nombre, puede faltar en pruebas de antes de este campo) — nunca
+ *  uno reemplaza al otro, ver CLAUDE.md. */
+function formatTestedBy_(test) {
+  var base = test.tested_by || '—';
+  return test.operador_nombre ? base + ' (' + test.operador_nombre + ')' : base;
+}
+
+function renderTestDetailBody_(test) {
+  var meta = '<div class="field-note">Técnico: ' + escapeHtml_(formatTestedBy_(test)) +
+    ' &middot; Instrumento: ' + escapeHtml_(test.instrument_used || '—') + '</div>';
+  var estadoCert = test.estado_certificacion || 'Certificada';
+  meta += '<div class="field-note"><span class="pill ' + estadoCertificacionPillClass_(estadoCert) + '">' + escapeHtml_(estadoCert) + '</span>';
+  if (estadoCert !== 'Borrador' && test.revisado_por) {
+    meta += ' &middot; Revisado por: ' + escapeHtml_(test.revisado_por) + (test.revisado_at ? ' (' + fmtDate_(test.revisado_at) + ')' : '');
+  }
+  meta += '</div>';
+  var body;
+  if (test.test_type === 'TTR') body = renderTtrTestDetail_(test);
+  else if (test.test_type === 'RESISTENCIA_DEVANADOS') body = renderWindingTestDetail_(test);
+  else if (test.test_type === 'AISLAMIENTO') body = renderInsulationTestDetail_(test);
+  else if (test.test_type === 'ACEITE_DIELECTRICO') body = renderOilTestDetail_(test);
+  else body = '<pre style="white-space:pre-wrap; font-size:11px;">' + escapeHtml_(JSON.stringify({ raw_readings: test.raw_readings, calculated_results: test.calculated_results }, null, 2)) + '</pre>';
+  return meta + body;
+}
+
+function renderTtrTestDetail_(test) {
+  var raw = test.raw_readings || {};
+  var calc = test.calculated_results || {};
+  var rows = [];
+  Object.keys(calc.taps || {}).map(Number).sort(function (a, b) { return a - b; }).forEach(function (tapNum) {
+    var tap = calc.taps[String(tapNum)];
+    Object.keys(tap.phases).forEach(function (phaseKey) {
+      var p = tap.phases[phaseKey];
+      rows.push('<tr><td>' + tapNum + '</td><td class="mono">' + escapeHtml_(phaseKey) + '</td>' +
+        '<td class="mono">' + (p.measuredRatio != null ? p.measuredRatio.toFixed(4) : '—') + '</td>' +
+        '<td class="mono">' + (p.appliedTheoreticalRatio != null ? p.appliedTheoreticalRatio.toFixed(4) : '—') + '</td>' +
+        '<td class="mono">' + (p.errorPercent != null ? p.errorPercent.toFixed(2) + ' %' : '—') + '</td>' +
+        '<td><span class="pill ' + verdictPillClass_(p.status) + '">' + escapeHtml_(p.status) + '</span></td></tr>');
+    });
+  });
+  var warn = '';
+  if (calc.theoreticalAvailable === false) {
+    warn = '<div class="field-note" style="color:var(--warning-text);">Teórico no disponible — falta voltaje nominal de placa.</div>';
+  } else if (calc.theoreticalReliable === false) {
+    warn = '<div class="field-note" style="color:var(--warning-text);">&#9888; Grupo de conexión no registrado en placa — teórico sin factor de relación trifásica, puede ser impreciso.</div>';
+  }
+  return '<div class="field-note">Tensión de prueba: ' + (raw.testVoltageV != null ? raw.testVoltageV + ' V' : '—') + '</div>' +
+    warn +
+    '<div style="overflow-x:auto;"><table><thead><tr><th>TAP</th><th>Fase</th><th>Medida</th><th>Teórica</th><th>Error %</th><th>Estado</th></tr></thead><tbody>' + rows.join('') + '</tbody></table></div>' +
+    '<div class="' + verdictBannerClass_(calc.overallVerdict) + '">Veredicto: ' + escapeHtml_(calc.overallVerdict) + '</div>';
+}
+
+function renderWindingTestDetail_(test) {
+  var calc = test.calculated_results || {};
+  function phaseRows(phases) {
+    return Object.keys(phases).map(function (k) {
+      var p = phases[k];
+      return '<tr><td class="mono">' + escapeHtml_(k) + '</td><td class="mono">' + p.resistanceOhm.toFixed(4) + '</td>' +
+        '<td class="mono">' + (p.deviationFromAvgPercent != null ? (p.deviationFromAvgPercent >= 0 ? '+' : '') + p.deviationFromAvgPercent.toFixed(2) + ' %' : '—') + '</td>' +
+        '<td><span class="pill ' + verdictPillClass_(p.status) + '">' + escapeHtml_(p.status) + '</span></td></tr>';
+    }).join('');
+  }
+  var html = '';
+  (calc.taps || []).forEach(function (tap) {
+    html += '<div class="field-note" style="font-weight:600;">Primario — TAP ' + tap.tapPosition + ' &middot; ' + tap.windingTemperatureC + '°C &middot; promedio ' + tap.averageResistanceOhm.toFixed(4) + ' &Omega;</div>' +
+      '<div style="overflow-x:auto;"><table><thead><tr><th>Fase</th><th>Resistencia (&Omega;)</th><th>Desviación</th><th>Estado</th></tr></thead><tbody>' + phaseRows(tap.phases) + '</tbody></table></div>';
+  });
+  if (calc.secondary) {
+    html += '<div class="field-note" style="font-weight:600;">Secundario &middot; ' + calc.secondary.windingTemperatureC + '°C &middot; promedio ' + calc.secondary.averageResistanceOhm.toFixed(4) + ' &Omega;</div>' +
+      '<div style="overflow-x:auto;"><table><thead><tr><th>Fase</th><th>Resistencia (&Omega;)</th><th>Desviación</th><th>Estado</th></tr></thead><tbody>' + phaseRows(calc.secondary.phases) + '</tbody></table></div>';
+  }
+  html += '<div class="' + verdictBannerClass_(calc.overallVerdict) + '">Veredicto: ' + escapeHtml_(calc.overallVerdict) + '</div>';
+  return html;
+}
+
+function renderInsulationTestDetail_(test) {
+  var raw = test.raw_readings || {};
+  var calc = test.calculated_results || {};
+  var rows = Object.keys(calc.measurements || {}).map(function (key) {
+    var m = calc.measurements[key];
+    var r = (raw.measurements && raw.measurements[key]) || {};
+    return '<tr><td>' + escapeHtml_(key) + '</td>' +
+      '<td class="mono">' + numOrDash_(r.r30sMegaohm) + '</td>' +
+      '<td class="mono">' + numOrDash_(r.r60sMegaohm) + '</td>' +
+      '<td class="mono">' + numOrDash_(r.r10minMegaohm) + '</td>' +
+      '<td class="mono">' + m.dar.toFixed(2) + ' (' + m.darRating + ')</td>' +
+      '<td class="mono">' + m.ip.toFixed(2) + ' (' + m.ipRating + ')</td></tr>';
+  }).join('');
+  return '<div class="field-note">Temperatura de devanado: ' + (raw.windingTemperatureC != null ? raw.windingTemperatureC + '°C' : '—') + '</div>' +
+    '<div style="overflow-x:auto;"><table><thead><tr><th>Combinación</th><th>R30s (M&Omega;)</th><th>R60s (M&Omega;)</th><th>R10min (M&Omega;)</th><th>DAR</th><th>IP</th></tr></thead><tbody>' + rows + '</tbody></table></div>' +
+    '<div class="' + verdictBannerClass_(calc.overallVerdict) + '">Veredicto: ' + escapeHtml_(calc.overallVerdict) + '</div>';
+}
+
+function renderOilTestDetail_(test) {
+  var raw = test.raw_readings || {};
+  var calc = test.calculated_results || {};
+  var html = '<div class="field-note">Muestra tomada por: ' + escapeHtml_(raw.sample_taken_by || '—') +
+    ' &middot; Fecha de muestreo: ' + (raw.sample_date ? fmtDate_(raw.sample_date) : '—') + '</div>';
+  var sections = calc.sections || {};
+  if (sections.fisicoquimico) {
+    html += '<div class="field-note" style="font-weight:600;">Fisicoquímico</div>' +
+      '<div style="overflow-x:auto;"><table><tbody>' +
+      '<tr><td>Agua (ppm)</td><td class="mono">' + numOrDash_(raw.agua_ppm) + '</td></tr>' +
+      '<tr><td>Rigidez dieléctrica (kV)</td><td class="mono">' + numOrDash_(raw.rigidez_dielectrica_kv) + '</td></tr>' +
+      '<tr><td>Tensión interfacial (dinas/cm)</td><td class="mono">' + numOrDash_(raw.tension_interfacial_dinas_cm) + '</td></tr>' +
+      '<tr><td>Número ácido (mg KOH/g)</td><td class="mono">' + numOrDash_(raw.numero_acido_mg_koh_g) + '</td></tr>' +
+      '<tr><td>Densidad relativa</td><td class="mono">' + numOrDash_(raw.densidad_relativa) + '</td></tr>' +
+      '<tr><td>Color ASTM</td><td>' + escapeHtml_(raw.color_astm || '—') + '</td></tr>' +
+      '<tr><td>Examen visual</td><td>' + escapeHtml_(raw.examen_visual || '—') + '</td></tr>' +
+      '</tbody></table></div>' +
+      '<div class="' + verdictBannerClass_(sections.fisicoquimico.verdict) + '">Fisicoquímico: ' + escapeHtml_(sections.fisicoquimico.verdict) + '</div>';
+  }
+  if (sections.dga) {
+    html += '<div class="field-note" style="font-weight:600;">Cromatografía de Gases Disueltos (DGA)</div>' +
+      '<div style="overflow-x:auto;"><table><tbody>' +
+      OIL_DGA_GASES.map(function (g) { return '<tr><td>' + escapeHtml_(g.label) + '</td><td class="mono">' + numOrDash_(raw[g.key]) + ' ppm</td></tr>'; }).join('') +
+      '</tbody></table></div>';
+  }
+  if (sections.pcb) {
+    html += '<div class="field-note" style="font-weight:600;">Cromatografía de PCB</div>' +
+      '<div style="overflow-x:auto;"><table><tbody>' +
+      OIL_PCB_AROCLORES.map(function (k) { return '<tr><td>' + k.replace('aroclor_', 'Aroclor ') + '</td><td class="mono">' + numOrDash_(raw[k]) + ' ppm</td></tr>'; }).join('') +
+      '<tr><td>Total PCB</td><td class="mono">' + sections.pcb.totalPcbPpm.toFixed(2) + ' ppm</td></tr>' +
+      '</tbody></table></div>' +
+      '<div class="' + verdictBannerClass_(sections.pcb.verdict) + '">PCB: ' + escapeHtml_(sections.pcb.verdict) + '</div>';
+  }
+  if (!sections.fisicoquimico && !sections.dga && !sections.pcb) {
+    html += '<div class="empty-note">Sin secciones activas registradas.</div>';
+  }
+  return html;
+}
+
+function fmtVoltage_(v) {
+  if (v === null || v === undefined || v === '') return '—';
+  return Number(v).toLocaleString('es-CO') + ' V';
+}
+
+function usesCustomMatrix() {
+  var t = state.currentTransformer;
+  return !!(t && (t.is_special_design || t.vector_group === 'CUSTOM'));
+}
+
+function getTapConfig() {
+  return (state.currentTransformer && state.currentTransformer.tap_config) ||
+    { nominalVoltage: 0, stepPercentage: 0, numPositions: 0, neutralPosition: 1, positions: [] };
+}
+
+function getPhaseKeys() {
+  var t = state.currentTransformer;
+  if (t && t.phase_type === 'MONOFASICO') return ['H1H2-X1X2'];
+  return ['H1H2-X1X2', 'H2H3-X2X3', 'H3H1-X3X1'];
+}
+
+/** las tarjetas de
+ *  digitación (TTR y Resistencia de Devanados) mostraban el identificador
+ *  interno crudo ("H1H2-X1X2", "H1-H2"...) como si fuera la etiqueta de
+ *  fase — el cliente pidió que se vea simplemente "U"/"V"/"W" (bobina
+ *  1/2/3), que es la nomenclatura que se usa en campo en Colombia.
+ *  Esto SOLO cambia lo que se MUESTRA en pantalla — los identificadores
+ *  internos (claves de `readings`/`phases`, lo que se guarda en
+ *  raw_readings_json/calculated_results_json y lo que arma el PDF) quedan
+ *  exactamente iguales, para no romper el cálculo ni los informes ya
+ *  certificados. Cualquier clave no reconocida se muestra tal cual (nunca
+ *  debe quedar en blanco). */
+var PHASE_DISPLAY_LABELS_ = {
+  'H1H2-X1X2': 'U', 'H2H3-X2X3': 'V', 'H3H1-X3X1': 'W',
+  'H1-H2': 'U', 'H2-H3': 'V', 'H3-H1': 'W',
+  'X1-X2': 'U', 'X2-X3': 'V', 'X3-X1': 'W'
+};
+function phaseDisplayLabel_(key) {
+  return PHASE_DISPLAY_LABELS_[key] || key;
+}
+
+function tapPositions() {
+  return getTapConfig().positions.map(function (p) { return p.position; }).sort(function (a, b) { return a - b; });
+}
+
+function tapVoltageFor(position) {
+  var found = getTapConfig().positions.filter(function (p) { return p.position === position; })[0];
+  return found ? found.voltage : null;
+}
+
+/** TTR y Resistencia de
+ *  Devanados arrancaban siempre en el primer TAP configurado — pero lo que
+ *  de verdad hay que probar en campo es la posición en la que está el
+ *  conmutador HOY (`posicion_actual_tap`), que puede ser distinta del TAP de
+ *  fábrica (`posicion_tap_nominal`, ese sí fijo, usado solo como referencia
+ *  para el Informe de Historial). Orden de preferencia: posición actual →
+ *  nominal → el primer TAP configurado (comportamiento de siempre si no se
+ *  diligenció ninguno de los dos). Nunca sugiere una posición que no exista
+ *  en el tap_config real del equipo. */
+function suggestedStartingTap_() {
+  var positions = tapPositions();
+  if (!positions.length) return null;
+  var t = state.currentTransformer;
+  var candidate = (t && t.posicion_actual_tap) || (t && t.posicion_tap_nominal) || null;
+  if (candidate && positions.indexOf(candidate) !== -1) return candidate;
+  return positions[0];
+}
+
+// ---------------------------------------------------------------
+// Formulario TTR
+// ---------------------------------------------------------------
+
+function renderTtrFormContext() {
+  var t = state.currentTransformer;
+  var editing = state.editingDraftTestId && state.editingTestType === 'TTR';
+  ttrEnsureTap_(state.ttr.currentTap);
+  document.getElementById('ttrFormSubtitle').innerHTML = 'TTR · ' + escapeHtml_(t.serial_number) + (state.ttr.currentTap !== null ? ' · Toma ' + state.ttr.currentTap : '') +
+    (editing ? ' · <strong>borrador guardado</strong>' : '');
+  document.getElementById('ttrTenantChip').textContent = state.username + ' · ' + state.role;
+  document.getElementById('ttrVectorGroupLabel').textContent = t.vector_group || 'Por confirmar';
+  document.getElementById('tapCountLabel').textContent = tapPositions().length;
+  document.getElementById('sessionRolePill').textContent = state.role || '—';
+  document.getElementById('submitTtrBtn').textContent = 'Guardar borrador';
+  var obs = document.getElementById('ttrObservaciones'); if (obs) obs.value = state.ttr.observaciones || '';
+  var cancel = document.getElementById('ttrCancelEdit'); if (cancel) cancel.hidden = !editing;
+  renderTtrExpected_();
+  renderTtrSync_();
+}
+
+function resetTtrStateFromTransformer() {
+  // Borrador local (v2): { testId, readings, observaciones }. Si pertenece a la edición de una prueba ya guardada (testId),
+  // lo recupera handleEditTestDraft_ al reabrir ESA prueba; una prueba nueva no debe heredar esas lecturas.
+  var draft = loadDraft_('ah_draft_ttr_' + state.currentTransformerId);
+  state.ttr.observaciones = ''; state.ttr.sync = 'limpio';
+  if (draft && draft.v === 2 && !draft.testId && draft.readings) {
+    state.ttr.readings = draft.readings; state.ttr.observaciones = draft.observaciones || ''; state.ttr.sync = 'local';
+    state.ttr.currentTap = ttrFirstTapWithData_() || suggestedStartingTap_();
+    ttrEnsureTap_(state.ttr.currentTap);
+    return;
+  }
+  state.ttr.currentTap = suggestedStartingTap_();
+  state.ttr.readings = {};
+  if (state.ttr.currentTap !== null) seedTtrTapReadings_(state.ttr.currentTap);
+}
+
+var TTR_FIELDS_ = ['measuredRatio', 'excitationCurrentMa', 'phaseDeviationDeg'];
+function ttrBlankReading_() { return { measuredRatio: null, excitationCurrentMa: null, phaseDeviationDeg: null, textos: {}, repetida: false, nota: '', valorAnterior: null }; }
+/** Deja la toma con todas sus fases (las que falten quedan en blanco = pendientes). Tolera borradores viejos o parciales. */
+function ttrEnsureTap_(tap) {
+  if (tap === null || tap === undefined) return;
+  if (!state.ttr.readings[tap]) state.ttr.readings[tap] = {};
+  getPhaseKeys().forEach(function (k) {
+    var r = state.ttr.readings[tap][k];
+    if (!r) { state.ttr.readings[tap][k] = ttrBlankReading_(); return; }
+    if (!r.textos) r.textos = {};
+    TTR_FIELDS_.forEach(function (f) { if (r[f] === undefined || r[f] === '' || (typeof r[f] === 'number' && isNaN(r[f]))) r[f] = null; });
+    if (r.repetida === undefined) r.repetida = !!r.valorAnterior;
+  });
+}
+/** Texto digitado → { v, ok }. Vacío = null y válido (pendiente). Acepta coma o punto. La relación no admite signo. */
+function ttrParse_(text, field) {
+  var s = String(text === null || text === undefined ? '' : text).trim().replace(/\s/g, '');
+  if (s === '') return { v: null, ok: true };
+  var re = field === 'phaseDeviationDeg' ? /^-?\d+([.,]\d+)?$/ : /^\d+([.,]\d+)?$/;
+  if (!re.test(s)) return { v: null, ok: false, msg: 'Escribe solo el número, con coma o punto decimal.' };
+  var v = parseFloat(s.replace(',', '.'));
+  if (field === 'measuredRatio' && !(v > 0)) return { v: null, ok: false, msg: 'La relación medida debe ser mayor que cero.' };
+  return { v: v, ok: true };
+}
+/** Lo que se muestra en el campo: el texto tal como se digitó; si no hay (dato antiguo), el número con coma decimal. */
+function ttrFieldText_(r, f) {
+  if (r.textos && r.textos[f] !== undefined && r.textos[f] !== null) return r.textos[f];
+  return r[f] === null || r[f] === undefined ? '' : String(r[f]).replace('.', ',');
+}
+function ttrTapCount_(tap) {
+  var rs = state.ttr.readings[tap] || {}, n = 0;
+  getPhaseKeys().forEach(function (k) { if (rs[k] && rs[k].measuredRatio !== null && rs[k].measuredRatio !== undefined) n++; });
+  return n;
+}
+function ttrFirstTapWithData_() {
+  var taps = Object.keys(state.ttr.readings).map(Number).sort(function (a, b) { return a - b; });
+  for (var i = 0; i < taps.length; i++) if (ttrTapCount_(taps[i]) > 0) return taps[i];
+  return null;
+}
+/** Campos con formato inválido en cualquier toma: [{ tap, key, field, msg }]. */
+function ttrInvalidFields_() {
+  var out = [];
+  Object.keys(state.ttr.readings).forEach(function (tap) {
+    getPhaseKeys().forEach(function (k) {
+      var r = state.ttr.readings[tap][k]; if (!r || !r.textos) return;
+      TTR_FIELDS_.forEach(function (f) { if (r.textos[f] !== undefined) { var p = ttrParse_(r.textos[f], f); if (!p.ok) out.push({ tap: Number(tap), key: k, field: f, msg: p.msg }); } });
+    });
+  });
+  return out;
+}
+function renderTtrSync_() {
+  var el = document.getElementById('ttrSync'); if (!el) return;
+  var s = state.ttr.sync;
+  el.className = 'sync-note' + (s === 'error' ? ' warn' : '');
+  el.textContent = s === 'local' ? 'Guardado en este dispositivo · sin sincronizar' : (s === 'sincronizado' ? 'Sincronizado' : (s === 'error' ? 'Guardado en este dispositivo · no se pudo sincronizar' : ''));
+  el.hidden = !el.textContent;
+}
+/** Relación esperada de la toma actual, con su fuente; si falta placa o conexión, se dice qué falta y dónde completarlo. */
+function renderTtrExpected_() {
+  var box = document.getElementById('ttrExpectedBox'); if (!box) return;
+  var t = state.currentTransformer, tap = state.ttr.currentTap, html = '<div class="ttr-exp-title">Relación esperada</div>';
+  if (tap === null) { box.innerHTML = html + '<div class="ttr-exp-sub">El equipo no tiene tomas configuradas.</div>'; return; }
+  if (usesCustomMatrix()) {
+    html += '<div class="ttr-exp-sub">Se toma de la matriz de derivaciones del equipo (fuente: datos del fabricante cargados en la app).</div>';
+  } else {
+    var calc = computeStandardTtrTheoretical_(tapVoltageFor(tap), t && t.lv_nominal_voltage, t && t.vector_group);
+    if (calc.state === 'unavailable') {
+      html += '<div class="ttr-exp-sub">Pendiente de confirmar placa y conexión</div>' +
+        '<button type="button" class="btn" style="margin-top:8px;" onclick="openEditTransformerModal_()">Completar placa del equipo</button>';
+    } else {
+      html += '<div class="ttr-exp-value num">' + calc.value.toFixed(4).replace('.', ',') + '</div>' +
+        '<div class="ttr-exp-sub">Toma ' + tap + ' · ' + fmtVoltage_(tapVoltageFor(tap)) + ' / ' + fmtVoltage_(t.lv_nominal_voltage) + (t.vector_group ? ' · ' + escapeHtml_(t.vector_group) : '') + ' · fuente: placa del equipo</div>' +
+        (calc.state === 'unreliable' ? '<div class="ttr-exp-sub" style="color:var(--warning-text);font-weight:600;">Grupo de conexión por confirmar: el valor no incluye el factor de conexión.</div>' : '');
+    }
+  }
+  html += '<div class="ttr-exp-sub">Criterio: error ≤ ±' + String(TOLERANCE_PERCENT).replace('.', ',') + ' % respecto de la relación esperada.</div>';
+  box.innerHTML = html;
+}
+
+function seedTtrTapReadings_(tap) {
+  state.ttr.readings[tap] = {};
+  ttrEnsureTap_(tap);
+}
+
+function selectTap(p) {
+  state.ttr.currentTap = p;
+  ttrEnsureTap_(p);
+  renderTtrFormContext();
+  renderTapChips();
+  renderPhaseEntries();
+  refreshTtr(true);
+}
+
+function renderTapChips() {
+  var row = document.getElementById('tapChipRow');
+  if (!row) return;
+  var total = getPhaseKeys().length;
+  row.innerHTML = tapPositions().map(function (p) {
+    var n = ttrTapCount_(p);
+    var cls = 'tap-chip' + (p === state.ttr.currentTap ? ' current' : '') + (n === total ? ' filled' : (n > 0 ? ' partial' : ''));
+    return '<button type="button" class="' + cls + '" onclick="selectTap(' + p + ')" aria-pressed="' + (p === state.ttr.currentTap) + '">Toma ' + p +
+      (n > 0 ? '<span class="tap-count">' + n + '/' + total + '</span>' : '') + '</button>';
+  }).join('');
+  var counter = document.getElementById('ttrTapCounter');
+  if (counter && state.ttr.currentTap !== null) {
+    var c = ttrTapCount_(state.ttr.currentTap);
+    counter.className = 'state-pill ' + (c === total ? 'ok' : 'warn');
+    counter.textContent = c + ' de ' + total + (total === 1 ? ' lectura' : ' lecturas');
+  }
+}
+
+function renderPhaseEntries() {
+  var wrap = document.getElementById('ttrPhaseEntries');
+  if (!wrap || state.ttr.currentTap === null) return;
+  ttrEnsureTap_(state.ttr.currentTap);
+  var readings = state.ttr.readings[state.ttr.currentTap];
+  function campo(k, f, label, unidad, principal) {
+    var r = readings[k], txt = ttrFieldText_(r, f), p = ttrParse_(txt, f), id = 'ttr_' + f + '_' + k;
+    return '<div class="field' + (p.ok ? '' : ' error') + '" id="' + id + '_f">' +
+      '<label for="' + id + '">' + label + (unidad ? ' <span class="unit">(' + unidad + ')</span>' : '') + '</label>' +
+      '<input class="mono' + (principal ? ' ttr-main-input' : '') + '" id="' + id + '" type="text" inputmode="decimal" autocomplete="off" placeholder="Pendiente" value="' + escapeHtml_(txt) + '"' +
+      ' oninput="updateReading(\'' + k + '\',\'' + f + '\',this.value)">' +
+      '<div class="field-error" id="' + id + '_e"' + (p.ok ? ' hidden' : '') + '>' + (p.ok ? '' : p.msg) + '</div></div>';
+  }
+  wrap.innerHTML = getPhaseKeys().map(function (k) {
+    var r = readings[k];
+    return '<div class="ttr-phase">' +
+      '<div class="ttr-phase-name">Fase ' + phaseDisplayLabel_(k) + ' <span>' + escapeHtml_(k) + '</span></div>' +
+      campo(k, 'measuredRatio', 'Relación medida', '', true) +
+      '<div class="ttr-phase-extra">' + campo(k, 'excitationCurrentMa', 'I. excitación', 'mA') + campo(k, 'phaseDeviationDeg', 'Desviación de fase', '°') + '</div>' +
+      renderRepeatToggle_('toggleTtrRepeat_', 'updateTtrNote_', k, r) +
+      '</div>';
+  }).join('');
+}
+
+function updateReading(key, field, value) {
+  var r = state.ttr.readings[state.ttr.currentTap][key];
+  var p = ttrParse_(value, field);
+  if (!r.textos) r.textos = {};
+  r.textos[field] = value;                 // se conserva lo digitado, con su precisión y su separador
+  r[field] = p.ok ? p.v : null;
+  // El error se pinta en el propio campo sin redibujar la fila (no se pierde el foco ni se cierra el teclado).
+  var base = 'ttr_' + field + '_' + key, f = document.getElementById(base + '_f'), e = document.getElementById(base + '_e');
+  if (f) f.classList.toggle('error', !p.ok);
+  if (e) { e.hidden = p.ok; e.textContent = p.ok ? '' : p.msg; }
+  refreshTtr();
+}
+
+/** Punto 6 (2026-09-13): marcador de "repetí esta lectura" reutilizable en
+ *  los 3 módulos (TTR/Devanados/Aislamiento) — al marcarlo, guarda una
+ *  copia (`valorAnterior`) de lo que había ANTES de repetir, para no
+ *  perder la primera lectura aunque el PDF solo muestre la final. */
+function renderRepeatToggle_(toggleFn, noteFn, key, r) {
+  return '<div class="repeat-row">' +
+    '<label class="repeat-toggle"><input type="checkbox" ' + (r.repetida ? 'checked' : '') +
+    ' onchange="' + toggleFn + '(\'' + key + '\', this.checked)"> Repetí esta lectura</label>' +
+    (r.repetida
+      ? '<input class="mono repeat-note" type="text" maxlength="140" placeholder="Motivo breve (ej. cable flojo, se repite la lectura)" value="' + escapeHtml_(r.nota || '') + '" oninput="' + noteFn + '(\'' + key + '\', this.value)">'
+      : '') +
+    '</div>';
+}
+
+function toggleTtrRepeat_(phaseKey, checked) {
+  var r = state.ttr.readings[state.ttr.currentTap][phaseKey];
+  if (checked) {
+    r.valorAnterior = { measuredRatio: r.measuredRatio, excitationCurrentMa: r.excitationCurrentMa, phaseDeviationDeg: r.phaseDeviationDeg };
+    r.repetida = true;
+  } else {
+    r.repetida = false;
+    r.valorAnterior = null;
+    r.nota = '';
+  }
+  renderPhaseEntries();
+  refreshTtr();
+}
+
+function updateTtrNote_(phaseKey, value) {
+  state.ttr.readings[state.ttr.currentTap][phaseKey].nota = value;
+  refreshTtr();
+}
+
+// ---- Matriz de derivaciones personalizada ----
+
+function resetMatrixStateFromTransformer() {
+  var t = state.currentTransformer;
+  var existing = t && t.custom_tap_ratio_matrix && t.custom_tap_ratio_matrix.taps;
+  if (existing && existing.length) {
+    state.matrix.taps = JSON.parse(JSON.stringify(existing));
+  } else {
+    state.matrix.taps = tapPositions().map(function (p) {
+      var phases = {};
+      getPhaseKeys().forEach(function (k) { phases[k] = { theoreticalRatio: 0 }; });
+      return { tapPosition: p, phases: phases };
+    });
+  }
+}
+
+function canEditMatrix_() {
+  return state.role === 'Administrador' || state.role === 'Supervisor';
+}
+
+function renderMatrixRows() {
+  var tbody = document.getElementById('matrixRows');
+  if (!tbody) return;
+  var disabled = !canEditMatrix_();
+  tbody.innerHTML = state.matrix.taps.map(function (t) {
+    var v = tapVoltageFor(t.tapPosition);
+    var cells = getPhaseKeys().map(function (k) {
+      var val = t.phases[k] ? t.phases[k].theoreticalRatio : 0;
+      return '<td><input class="mono" type="number" step="0.001" value="' + val + '" ' + (disabled ? 'disabled' : '') +
+        ' onchange="updateMatrixValue(' + t.tapPosition + ',\'' + k + '\',this.value)"></td>';
+    }).join('');
+    return '<tr>' +
+      '<td class="mono">' + t.tapPosition + '</td>' +
+      '<td class="mono">' + (v != null ? Math.round(v) : '—') + '</td>' +
+      cells +
+      '<td><button class="matrix-remove" ' + ((disabled || state.matrix.taps.length <= 1) ? 'disabled' : '') +
+      ' onclick="removeTapRow(' + t.tapPosition + ')">&times;</button></td>' +
+      '</tr>';
+  }).join('');
+
+  document.getElementById('matrixLock').hidden = !disabled;
+  document.getElementById('addTapBtn').disabled = disabled;
+  document.getElementById('saveMatrixBtn').disabled = disabled;
+}
+
+function updateMatrixValue(tapPosition, key, value) {
+  var t = state.matrix.taps.filter(function (x) { return x.tapPosition === tapPosition; })[0];
+  if (!t) return;
+  var v = parseDecimal_(value); if (isNaN(v)) v = 0;
+  t.phases[key] = { theoreticalRatio: v };
+}
+
+function addTapRow() {
+  var existing = state.matrix.taps.map(function (t) { return t.tapPosition; });
+  var nextPos = existing.length ? Math.max.apply(null, existing) + 1 : 1;
+  var phases = {};
+  getPhaseKeys().forEach(function (k) { phases[k] = { theoreticalRatio: 0 }; });
+  state.matrix.taps.push({ tapPosition: nextPos, phases: phases });
+  renderMatrixRows();
+}
+
+function removeTapRow(tapPosition) {
+  if (state.matrix.taps.length <= 1) return;
+  state.matrix.taps = state.matrix.taps.filter(function (t) { return t.tapPosition !== tapPosition; });
+  renderMatrixRows();
+}
+
+function saveMatrix() {
+  if (!canEditMatrix_()) return;
+  var btn = document.getElementById('saveMatrixBtn');
+  var status = document.getElementById('matrixSubmitStatus');
+  btn.disabled = true;
+  setStatus_(status, 'Guardando…', false);
+
+  callApi('updateTransformer', 'POST', {
+    id: state.currentTransformerId,
+    custom_tap_ratio_matrix: { source: 'Cargada desde la interfaz · ' + (state.username || 'usuario'), taps: state.matrix.taps }
+  }).then(function () {
+    setStatus_(status, 'Matriz guardada', true);
+    state.currentTransformer.custom_tap_ratio_matrix = { taps: JSON.parse(JSON.stringify(state.matrix.taps)) };
+    refreshTtr();
+  }).catch(function (err) {
+    if (err.status !== 402 && err.status !== 403) setStatus_(status, formatNetworkAwareError_(err), false, true);
+  }).then(function () { btn.disabled = false; });
+}
+
+// ---- Cálculo local (vista previa) y payloads ----
+
+/**
+ * Réplica EXACTA de la fórmula estándar (no-matriz-personalizada) de
+ * calculateTtr_ en Código.gs: `multiplier * (tapVoltage / lvNominalVoltage)`,
+ * con `multiplier` de VECTOR_GROUP_MULTIPLIERS si hay grupo de conexión, 1 si
+ * no. Copiada aquí a propósito (mismo criterio de duplicación que el resto de
+ * la app — NIT, umbrales de Aceite, etc., ver CLAUDE.md) porque no hay build
+ * step que comparta código entre el frontend y Apps Script.
+ *
+ * A diferencia del backend (que lanza una excepción si falta un dato),
+ * esta versión NUNCA lanza — el técnico sigue midiendo y enviando aunque
+ * falte tensión de placa o grupo de conexión, así que la vista previa debe
+ * degradarse a un estado explícito en vez de romperse. Devuelve:
+ *   - { state: 'unavailable' } — falta tensión nominal (primaria y/o
+ *     secundaria) o el TAP no tiene voltaje configurado (tap_config en 0,
+ *     típicamente porque la tensión primaria estaba vacía al crear el
+ *     equipo) → no hay ningún teórico que mostrar, ni siquiera impreciso.
+ *   - { state: 'unreliable', value } — sí hay tensiones, pero el grupo de
+ *     conexión está vacío: se calcula igual con multiplier=1 (mismo
+ *     comportamiento que el backend), pero marcado como no confiable — el
+ *     factor √3 puede faltar y no hay forma de saberlo sin el dato.
+ *   - { state: 'ok', value } — grupo de conexión reconocido, cálculo normal.
+ *
+ * Verificación de alineación con el backend (caso conocido, documentado en
+ * CLAUDE.md "TTR — vista previa..."): transformador Dyn5, TAP con
+ * tapVoltage=13860, lv_nominal_voltage=440 → multiplier=√3≈1.7320508 →
+ * theoretical≈54.548... Este valor coincide, dígito
+ * por dígito hasta el redondeo de UI, entre esta función y lo que guarda
+ * calculateTtr_ para el mismo envío real.
+ */
+function computeStandardTtrTheoretical_(tapVoltage, lvNominalVoltage, vectorGroup) {
+  if (!tapVoltage || !lvNominalVoltage) return { state: 'unavailable' };
+  if (!vectorGroup) return { state: 'unreliable', value: 1 * (tapVoltage / lvNominalVoltage) };
+  var multiplier = VECTOR_GROUP_MULTIPLIERS[vectorGroup];
+  if (multiplier === undefined) return { state: 'unreliable', value: 1 * (tapVoltage / lvNominalVoltage) };
+  return { state: 'ok', value: multiplier * (tapVoltage / lvNominalVoltage) };
+}
+
+function computeTtrPreview(p) {
+  var t = state.currentTransformer;
+  var useCustom = usesCustomMatrix();
+  var mrow = useCustom ? state.matrix.taps.filter(function (tp) { return tp.tapPosition === p; })[0] : null;
+  var tapVoltage = tapVoltageFor(p);
+  var readings = state.ttr.readings[p] || {};
+
+  var rows = getPhaseKeys().map(function (k) {
+    var measured = readings[k] && readings[k].measuredRatio !== undefined ? readings[k].measuredRatio : null;
+    var theoretical = null;
+    var theoState = 'ok';
+
+    if (useCustom) {
+      theoretical = mrow && mrow.phases[k] ? mrow.phases[k].theoreticalRatio : null;
+      if (!theoretical) { theoretical = null; theoState = 'unavailable'; }
+    } else {
+      var calc = computeStandardTtrTheoretical_(tapVoltage, t && t.lv_nominal_voltage, t && t.vector_group);
+      theoState = calc.state;
+      theoretical = calc.state === 'unavailable' ? null : calc.value;
+    }
+
+    // Vacío (null) = pendiente. Réplica de calculateTtr_ en Código.gs: sin lectura o sin relación esperada no hay resultado.
+    if (theoretical == null || measured == null) {
+      return { key: k, measured: measured, theoretical: theoretical, theoState: theoState, errorPercent: null, status: 'pending' };
+    }
+    var err = ((measured - theoretical) / theoretical) * 100;
+    return { key: k, measured: measured, theoretical: theoretical, theoState: theoState, errorPercent: err, status: Math.abs(err) <= TOLERANCE_PERCENT ? 'APROBADO' : 'RECHAZADO' };
+  });
+  var verdict = rows.some(function (r) { return r.status === 'pending'; }) ? 'PENDIENTE'
+    : (rows.every(function (r) { return r.status === 'APROBADO'; }) ? 'APROBADO' : 'RECHAZADO');
+  return { rows: rows, verdict: verdict };
+}
+
+function renderTtrPreview() {
+  var tap = state.ttr.currentTap;
+  document.getElementById('previewTapLabel').textContent = tap == null ? '—' : tap;
+  if (tap == null) return;
+
+  var result = computeTtrPreview(tap);
+  var faltanLecturas = 0, faltaEsperada = false;
+  document.getElementById('ttrPreviewRows').innerHTML = result.rows.map(function (r) {
+    var errText, errCls;
+    if (r.status === 'pending') { errText = 'Pendiente'; errCls = 'pending'; }
+    else { errText = (r.errorPercent >= 0 ? '+' : '') + r.errorPercent.toFixed(2).replace('.', ',') + ' %'; errCls = r.status === 'APROBADO' ? 'ok' : 'bad'; }
+    if (r.theoState === 'unreliable' && errCls !== 'pending') errCls = 'warn';
+    if (r.measured == null) faltanLecturas++;
+    if (r.theoretical == null) faltaEsperada = true;
+    var measuredTxt = r.measured != null ? String(r.measured).replace('.', ',') : 'pendiente';
+    var theoTxt = r.theoretical != null ? r.theoretical.toFixed(4).replace('.', ',') : 'pendiente';
+    return '<div class="preview-row"><span class="phase-name">' + phaseDisplayLabel_(r.key) + '</span>' +
+      '<span class="num">medida ' + measuredTxt + ' &middot; esperada ' + theoTxt + '</span>' +
+      '<span class="err ' + errCls + '">' + errText + '</span></div>';
+  }).join('');
+
+  var banner = document.getElementById('ttrVerdictBanner');
+  banner.className = 'verdict-banner' + (result.verdict === 'APROBADO' ? ' success' : result.verdict === 'RECHAZADO' ? ' danger' : ' warning');
+  if (result.verdict === 'PENDIENTE') {
+    var motivos = [];
+    if (faltanLecturas) motivos.push(faltanLecturas === 1 ? 'falta 1 lectura' : 'faltan ' + faltanLecturas + ' lecturas');
+    if (faltaEsperada) motivos.push('falta confirmar placa y conexión');
+    banner.innerHTML = 'Toma ' + tap + ': pendiente<span class="tol">' + motivos.join(' · ') + '</span>';
+  } else {
+    banner.innerHTML = 'Toma ' + tap + ': resultado preliminar ' + result.verdict + '<span class="tol">criterio &plusmn;' + String(TOLERANCE_PERCENT).replace('.', ',') + '&nbsp;% · el dictamen lo registra quien revisa</span>';
+  }
+}
+
+function buildTtrRequestBody() {
+  var measurements = {};
+  Object.keys(state.ttr.readings).forEach(function (tapStr) {
+    var tap = state.ttr.readings[tapStr];
+    if (ttrTapCount_(tapStr) === 0) return;                 // una toma sin ninguna relación medida no se envía
+    var phaseObj = {};
+    getPhaseKeys().forEach(function (k) {
+      var r = tap[k] || ttrBlankReading_();
+      phaseObj[k] = {
+        measuredRatio: r.measuredRatio, excitationCurrentMa: r.excitationCurrentMa, phaseDeviationDeg: r.phaseDeviationDeg,
+        textos: r.textos || {},                               // lo digitado tal cual, para reabrir el borrador con la misma precisión
+        nota: r.repetida ? (r.nota || '') : null, valorAnterior: r.repetida ? r.valorAnterior : null
+      };
+    });
+    measurements[tapStr] = phaseObj;
+  });
+  return {
+    transformer_id: state.currentTransformerId,
+    instrument_used: document.getElementById('ttrInstrument').value,
+    operador_nombre: getOperatorName_(),
+    temperatura_ambiente: document.getElementById('ttrTempAmbiente').value,
+    humedad_relativa: document.getElementById('ttrHumedad').value,
+    readings: { testVoltageV: parseDecimal_(document.getElementById('ttrVoltage').value) || null, observaciones: (state.ttr.observaciones || '').trim(), measurements: measurements }
+  };
+}
+
+function buildMatrixRequestBody() {
+  return {
+    id: state.currentTransformerId,
+    custom_tap_ratio_matrix: { source: 'Cargada desde la interfaz', taps: state.matrix.taps }
+  };
+}
+
+function refreshTtr(sinCambios) {
+  renderTtrPreview();
+  renderTapChips();
+  if (sinCambios === true) return;                          // solo se cambió de toma o se abrió el formulario: no hay nada nuevo que guardar
+  state.ttr.sync = 'local';
+  saveDraft_('ah_draft_ttr_' + state.currentTransformerId, { v: 2, testId: (state.editingTestType === 'TTR' && state.editingDraftTestId) || null,
+    readings: state.ttr.readings, observaciones: state.ttr.observaciones || '' });
+  renderTtrSync_();
+}
+function updateTtrObservaciones_(value) { state.ttr.observaciones = value; refreshTtr(); }
+
+function submitTtr() {
+  var btn = document.getElementById('submitTtrBtn');
+  var status = document.getElementById('ttrSubmitStatus');
+  var editingId = state.editingDraftTestId && state.editingTestType === 'TTR' ? state.editingDraftTestId : null;
+
+  // Antes de enviar: se explica qué falta y se lleva al campo correcto.
+  var invalid = ttrInvalidFields_();
+  if (invalid.length) {
+    var x = invalid[0];
+    if (x.tap !== state.ttr.currentTap) selectTap(x.tap);
+    setStatus_(status, 'Revisa el dato marcado en la toma ' + x.tap + ', fase ' + phaseDisplayLabel_(x.key) + ': ' + x.msg, false, true);
+    var bad = document.getElementById('ttr_' + x.field + '_' + x.key); if (bad) { bad.scrollIntoView({ block: 'center' }); bad.focus(); }
+    return;
+  }
+  if (ttrFirstTapWithData_() === null) {
+    setStatus_(status, 'Registra al menos una relación medida para guardar el borrador.', false, true);
+    var first = document.getElementById('ttr_measuredRatio_' + getPhaseKeys()[0]); if (first) { first.scrollIntoView({ block: 'center' }); first.focus(); }
+    return;
+  }
+
+  btn.disabled = true;
+  setStatus_(status, 'Guardando…', false);
+
+  readFileAsBase64_(document.getElementById('ttrEvidence'))
+    .then(function (evidence) {
+      var body = buildTtrRequestBody();
+      warnIfInstrumentExpired_(body.instrument_used);
+      if (evidence) { body.file_base64 = evidence.base64; body.file_mime_type = evidence.mimeType; }
+      if (editingId) { body.id = editingId; return callApi('updateTestDraft', 'POST', body); }
+      return callApi('submitTtrTest', 'POST', body);
+    })
+    .then(function (data) {
+      var calc = data.calculated_results || {}, pend = calc.pendingReadings || 0, reg = calc.registeredReadings || 0;
+      var msg = 'Borrador guardado · ' + reg + ' de ' + (reg + pend) + ' lecturas registradas' +
+        (calc.overallVerdict === 'PENDIENTE' ? (pend ? (pend === 1 ? ' · falta 1' : ' · faltan ' + pend) : ' · falta confirmar placa y conexión') : ' · resultado preliminar: ' + calc.overallVerdict + ' · pendiente de dictamen');
+      setStatus_(status, msg, true);
+      showToast_(msg, calc.overallVerdict === 'PENDIENTE' ? 'warning' : 'success', 5000);
+      clearDraft_('ah_draft_ttr_' + state.currentTransformerId);
+      state.ttr.sync = 'sincronizado';
+      state.editingDraftTestId = data.id || editingId; state.editingTestType = 'TTR';   // se sigue editando el MISMO borrador: guardar de nuevo no crea otra prueba
+      renderTtrFormContext();
+      return callApi('listTests', 'GET', { transformer_id: state.currentTransformerId });
+    })
+    .then(function (tests) {
+      state.currentTests = tests || [];
+      saveDraft_('ah_cache_tests_' + state.currentTransformerId, state.currentTests);
+      renderDetail();
+    })
+    .catch(function (err) {
+      // Las lecturas quedan intactas en pantalla y en este dispositivo: se puede reintentar sin volver a digitar.
+      state.ttr.sync = 'error'; renderTtrSync_();
+      if (!err || (err.status !== 402 && err.status !== 403)) setStatus_(status, formatNetworkAwareError_(err || {}) + ' Lo digitado quedó guardado en este dispositivo.', false, true);
+    })
+    .then(function () { btn.disabled = false; });
+}
+
+// ---------------------------------------------------------------
+// Formulario de Resistencia de Devanados (multi-TAP)
+// ---------------------------------------------------------------
+
+function renderWindingFormContext() {
+  var t = state.currentTransformer;
+  var editing = state.editingDraftTestId && state.editingTestType === 'RESISTENCIA_DEVANADOS';
+  document.getElementById('wrFormSubtitle').innerHTML = escapeHtml_(t.serial_number + ' · Desbalance entre fases') +
+    (editing ? ' · <strong>Editando borrador existente</strong> · <a href="#" onclick="event.preventDefault(); cancelEditDraft_();">Cancelar edición</a>' : '');
+  document.getElementById('wrTenantChip').textContent = state.username + ' · ' + state.role;
+  document.getElementById('submitWrBtn').textContent = editing ? 'Guardar cambios en el borrador' : 'Enviar prueba';
+
+  ['primario', 'secundario'].forEach(function (section) {
+    var checkboxIds = { primario: 'wrSectionPrimario', secundario: 'wrSectionSecundario' };
+    var bodyIds = { primario: 'wrBodyPrimario', secundario: 'wrBodySecundario' };
+    var previewIds = { primario: 'wrPreviewPrimario', secundario: 'wrPreviewSecundario' };
+    var checked = state.wr[section + '_realizado'] !== false;
+    document.getElementById(checkboxIds[section]).checked = checked;
+    document.getElementById(bodyIds[section]).hidden = !checked;
+    document.getElementById(previewIds[section]).hidden = !checked;
+  });
+}
+
+/** Los identificadores de fase de TTR (H1H2-X1X2) y de resistencia de devanados (H1-H2) difieren; se mapean explícitamente. */
+var TTR_TO_WR_PHASE_MAP = { 'H1H2-X1X2': 'H1-H2', 'H2H3-X2X3': 'H2-H3', 'H3H1-X3X1': 'H3-H1' };
+
+function defaultWrPhases_() {
+  var p = {};
+  getPhaseKeys().forEach(function (k) { p[TTR_TO_WR_PHASE_MAP[k] || k] = { resistanceOhm: 0, repetida: false, nota: '', valorAnterior: null }; });
+  return p;
+}
+
+/** El secundario usa sus propias claves (X1-X2/X2-X3/X3-X1) — nunca las del
+ *  primario — y respeta monofásico/trifásico igual que el primario, pero sin
+ *  concepto de TAP: normalmente no tiene cambiador de tomas. */
+function getSecondaryPhaseKeys_() {
+  var t = state.currentTransformer;
+  if (t && t.phase_type === 'MONOFASICO') return ['X1-X2'];
+  return ['X1-X2', 'X2-X3', 'X3-X1'];
+}
+
+function defaultWrSecondary_() {
+  var phases = {};
+  getSecondaryPhaseKeys_().forEach(function (k) { phases[k] = { resistanceOhm: 0, repetida: false, nota: '', valorAnterior: null }; });
+  return { windingTemperatureC: 25, phases: phases };
+}
+
+/** algunos
+ *  micro-ohmetros miden/muestran en mΩ o µΩ (resistencias de devanado bajas,
+ *  típico en BT) — antes el campo solo aceptaba Ω, obligando al técnico a
+ *  convertir a mano. El dato CANÓNICO guardado y enviado al backend sigue
+ *  siendo siempre Ω (`resistanceOhm`, sin tocar `calculateWindingResistance_`
+ *  ni el informe) — el selector solo cambia qué unidad ve/digita el técnico;
+ *  la conversión pasa en `updateWrPhase_`/`updateWrSecondaryPhase_` (al
+ *  guardar) y en los renders (al mostrar). El desbalance % es relativo entre
+ *  fases, así que es matemáticamente indiferente a la unidad — ninguna
+ *  fórmula de veredicto cambia. */
+var WR_RESISTANCE_UNIT_FACTORS_ = { ohm: 1, milliohm: 0.001, microohm: 0.000001 };
+var WR_RESISTANCE_UNIT_LABELS_ = { ohm: 'Ω', milliohm: 'mΩ', microohm: 'µΩ' };
+/** Solo PRESENTACIÓN del valor ya convertido (Ω → unidad elegida): 12 cifras
+ *  significativas, que elimina el ruido de coma flotante (p. ej.
+ *  0.512 / 1e-6 = 512000.00000000006 → "512000") sin perder ninguna cifra real
+ *  de una lectura de instrumento. No cambia el valor guardado (siempre Ω). */
+function formatWrDisplayValue_(ohm, factor) {
+  var v = ohm / factor;
+  return isFinite(v) ? String(parseFloat(v.toPrecision(12))) : String(v);
+}
+/** `side` = 'Primary' | 'Secondary' — primario y secundario llevan su propia unidad. */
+function wrResistanceUnit_(side) {
+  var u = state.wr['resistanceUnit' + side];
+  return WR_RESISTANCE_UNIT_FACTORS_[u] ? u : 'ohm';
+}
+function wrResistanceUnitFactor_(side) {
+  return WR_RESISTANCE_UNIT_FACTORS_[wrResistanceUnit_(side)];
+}
+function updateWrResistanceUnit_(side, unit) {
+  state.wr['resistanceUnit' + side] = WR_RESISTANCE_UNIT_FACTORS_[unit] ? unit : 'ohm';
+  if (side === 'Primary') renderWrPhaseEntries(); else renderWrSecondaryPhaseEntries();
+  refreshWindingLight_(); // guarda el borrador con la unidad elegida
+}
+
+/** Punto 4 (2026-09-13): primario y secundario ahora son cada uno opcional
+ *  — el técnico marca solo lo que probó en esta visita. Ambos empiezan
+ *  marcados por defecto (comportamiento histórico: siempre se pedían los
+ *  dos), el técnico desmarca el que no aplique. */
+function resetWindingStateFromTransformer() {
+  var firstTap = suggestedStartingTap_() || 1;
+  state.wr.resistanceUnitPrimary = 'ohm';
+  state.wr.resistanceUnitSecondary = 'ohm';
+  var draft = loadDraft_('ah_draft_wr_' + state.currentTransformerId);
+  if (draft && draft.readings && Object.keys(draft.readings).length) {
+    state.wr.readings = draft.readings;
+    state.wr.currentTap = Object.keys(draft.readings).map(Number).sort(function (a, b) { return a - b; })[0];
+    state.wr.secondary = draft.secondary || defaultWrSecondary_();
+    state.wr.primario_realizado = draft.primario_realizado !== false;
+    state.wr.secundario_realizado = draft.secundario_realizado !== false;
+    // Unidades guardadas con el borrador; un borrador antiguo (sin esos
+    // campos) o con un valor no reconocido cae en Ω, igual que antes.
+    state.wr.resistanceUnitPrimary = WR_RESISTANCE_UNIT_FACTORS_[draft.resistanceUnitPrimary] ? draft.resistanceUnitPrimary : 'ohm';
+    state.wr.resistanceUnitSecondary = WR_RESISTANCE_UNIT_FACTORS_[draft.resistanceUnitSecondary] ? draft.resistanceUnitSecondary : 'ohm';
+    // Más de 1 TAP ya digitado en el borrador local = se venía trabajando en
+    // modo "todas las posiciones" — se respeta para no esconder TAPs ya
+    // hechos detrás del modo "solo la posición actual".
+    state.wr.scope = Object.keys(draft.readings).length > 1 ? 'all' : 'current';
+    syncWrScopeUI_();
+    return;
+  }
+  state.wr.currentTap = firstTap;
+  state.wr.readings = {};
+  state.wr.readings[firstTap] = { windingTemperatureC: 25, phases: defaultWrPhases_() };
+  state.wr.secondary = defaultWrSecondary_();
+  state.wr.primario_realizado = true;
+  state.wr.secundario_realizado = true;
+  // por defecto se
+  // asume que la visita es solo a la posición actual del conmutador (lo más
+  // común en campo) — se oculta "+ Agregar TAP"/"Quitar TAP actual" para no
+  // sugerir que faltan más TAPs por medir. El técnico cambia a "Todas las
+  // posiciones" si de verdad va a hacer un levantamiento completo.
+  state.wr.scope = 'current';
+  syncWrScopeUI_();
+}
+
+/** Muestra/oculta "+ Agregar TAP"/"Quitar TAP actual" según el alcance
+ *  declarado — ver resetWindingStateFromTransformer. */
+function syncWrScopeUI_() {
+  var select = document.getElementById('wrScopeSelect');
+  if (select) select.value = state.wr.scope || 'current';
+  var actionsRow = document.getElementById('wrTapActionsRow');
+  if (actionsRow) actionsRow.style.display = (state.wr.scope === 'all') ? '' : 'none';
+  var unitSelectP = document.getElementById('wrResistanceUnitSelectPrimary');
+  if (unitSelectP) unitSelectP.value = wrResistanceUnit_('Primary');
+  var unitSelectS = document.getElementById('wrResistanceUnitSelectSecondary');
+  if (unitSelectS) unitSelectS.value = wrResistanceUnit_('Secondary');
+}
+
+/** Cambio manual de alcance desde el selector del formulario. Pasar a
+ *  "current" cuando ya hay más de 1 TAP digitado exige confirmación — nunca
+ *  descarta datos ya escritos sin que el técnico lo pida explícitamente. */
+function updateWrScope_(value) {
+  if (value === 'current') {
+    var keys = Object.keys(state.wr.readings).map(Number);
+    if (keys.length > 1) {
+      var keep = suggestedStartingTap_() || keys[0];
+      if (!confirm('Ya hay datos digitados en ' + keys.length + ' TAPs. ¿Dejar solo el TAP ' + keep + ' (posición actual) y descartar los demás de este formulario?')) {
+        syncWrScopeUI_(); // revierte el <select> a "all", que es lo que sigue siendo cierto
+        return;
+      }
+      var keptReadings = state.wr.readings[keep];
+      state.wr.readings = {};
+      state.wr.readings[keep] = keptReadings;
+      state.wr.currentTap = keep;
+      renderWrTapChips();
+      renderWrPhaseEntries();
+    }
+  }
+  state.wr.scope = value;
+  syncWrScopeUI_();
+  refreshWindingLight_();
+}
+
+/** Marca/desmarca la sección Primario o Secundario — mismo patrón que
+ *  toggleOilSection_ para las 3 secciones de Aceite. No borra los datos ya
+ *  digitados, solo oculta la sección y evita que se envíe. */
+function toggleWrSection_(section) {
+  var checkboxIds = { primario: 'wrSectionPrimario', secundario: 'wrSectionSecundario' };
+  var bodyIds = { primario: 'wrBodyPrimario', secundario: 'wrBodySecundario' };
+  var previewIds = { primario: 'wrPreviewPrimario', secundario: 'wrPreviewSecundario' };
+  var checked = document.getElementById(checkboxIds[section]).checked;
+  document.getElementById(bodyIds[section]).hidden = !checked;
+  document.getElementById(previewIds[section]).hidden = !checked;
+  state.wr[section + '_realizado'] = checked;
+  refreshWinding();
+}
+
+function renderWrTapChips() {
+  var row = document.getElementById('wrTapChipRow');
+  if (!row) return;
+  var taps = Object.keys(state.wr.readings).map(Number).sort(function (a, b) { return a - b; });
+  row.innerHTML = taps.map(function (p) {
+    var cls = 'tap-chip filled' + (p === state.wr.currentTap ? ' current' : '');
+    return '<div class="' + cls + '" onclick="selectWrTap(' + p + ')">TAP ' + p + '</div>';
+  }).join('');
+  document.getElementById('wrTapCountLabel').textContent = taps.length;
+  document.getElementById('removeWrTapBtn').disabled = taps.length <= 1;
+}
+
+function selectWrTap(p) {
+  state.wr.currentTap = p;
+  if (!state.wr.readings[p]) {
+    state.wr.readings[p] = { windingTemperatureC: 25, phases: defaultWrPhases_() };
+  }
+  renderWrTapChips();
+  renderWrPhaseEntries();
+  refreshWinding();
+}
+
+function renderWrPhaseEntries() {
+  var wrap = document.getElementById('wrPhaseEntries');
+  if (!wrap) return;
+  var tap = state.wr.readings[state.wr.currentTap];
+  document.getElementById('wrTemp').value = tap.windingTemperatureC;
+  document.getElementById('wrTempTapLabel').textContent = state.wr.currentTap;
+  document.getElementById('wrPreviewTapLabel').textContent = state.wr.currentTap;
+  var unitFactor = wrResistanceUnitFactor_('Primary');
+  var unitLabel = WR_RESISTANCE_UNIT_LABELS_[wrResistanceUnit_('Primary')];
+  wrap.innerHTML = Object.keys(tap.phases).map(function (k) {
+    var r = tap.phases[k];
+    return '<div class="phase-entry">' +
+      '<div class="ph-name">' + phaseDisplayLabel_(k) + '</div>' +
+      '<div class="field"><label>Resistencia (' + unitLabel + ')</label><input class="mono" type="text" inputmode="decimal" pattern="[0-9]*[.,]?[0-9]*" value="' + formatWrDisplayValue_(r.resistanceOhm, unitFactor) + '" oninput="updateWrPhase(\'' + k + '\',this.value)"></div>' +
+      renderRepeatToggle_('toggleWrRepeat_', 'updateWrNote_', k, r) +
+      '</div>';
+  }).join('');
+}
+
+function updateWrPhase(key, value) {
+  var v = parseDecimal_(value); if (isNaN(v)) v = 0;
+  var phases = state.wr.readings[state.wr.currentTap].phases;
+  if (!phases[key]) phases[key] = { resistanceOhm: 0, repetida: false, nota: '', valorAnterior: null };
+  phases[key].resistanceOhm = v * wrResistanceUnitFactor_('Primary');
+  refreshWindingLight_();
+}
+
+function toggleWrRepeat_(phaseKey, checked) {
+  var r = state.wr.readings[state.wr.currentTap].phases[phaseKey];
+  if (checked) {
+    r.valorAnterior = { resistanceOhm: r.resistanceOhm };
+    r.repetida = true;
+  } else {
+    r.repetida = false;
+    r.valorAnterior = null;
+    r.nota = '';
+  }
+  renderWrPhaseEntries();
+  refreshWinding();
+}
+
+function updateWrNote_(phaseKey, value) {
+  state.wr.readings[state.wr.currentTap].phases[phaseKey].nota = value;
+  refreshWindingLight_();
+}
+
+function updateWrTemp(value) {
+  var v = parseDecimal_(value); if (isNaN(v)) v = 0;
+  state.wr.readings[state.wr.currentTap].windingTemperatureC = v;
+  refreshWindingLight_();
+}
+
+function renderWrSecondaryPhaseEntries() {
+  var wrap = document.getElementById('wrSecondaryPhaseEntries');
+  if (!wrap) return;
+  document.getElementById('wrSecondaryTemp').value = state.wr.secondary.windingTemperatureC;
+  var unitFactor2 = wrResistanceUnitFactor_('Secondary');
+  var unitLabel2 = WR_RESISTANCE_UNIT_LABELS_[wrResistanceUnit_('Secondary')];
+  wrap.innerHTML = Object.keys(state.wr.secondary.phases).map(function (k) {
+    var r = state.wr.secondary.phases[k];
+    return '<div class="phase-entry">' +
+      '<div class="ph-name">' + phaseDisplayLabel_(k) + '</div>' +
+      '<div class="field"><label>Resistencia (' + unitLabel2 + ')</label><input class="mono" type="text" inputmode="decimal" pattern="[0-9]*[.,]?[0-9]*" value="' + formatWrDisplayValue_(r.resistanceOhm, unitFactor2) + '" oninput="updateWrSecondaryPhase_(\'' + k + '\',this.value)"></div>' +
+      renderRepeatToggle_('toggleWrSecondaryRepeat_', 'updateWrSecondaryNote_', k, r) +
+      '</div>';
+  }).join('');
+}
+
+function updateWrSecondaryPhase_(key, value) {
+  var v = parseDecimal_(value); if (isNaN(v)) v = 0;
+  var phases = state.wr.secondary.phases;
+  if (!phases[key]) phases[key] = { resistanceOhm: 0, repetida: false, nota: '', valorAnterior: null };
+  phases[key].resistanceOhm = v * wrResistanceUnitFactor_('Secondary');
+  refreshWindingLight_();
+}
+
+function toggleWrSecondaryRepeat_(phaseKey, checked) {
+  var r = state.wr.secondary.phases[phaseKey];
+  if (checked) {
+    r.valorAnterior = { resistanceOhm: r.resistanceOhm };
+    r.repetida = true;
+  } else {
+    r.repetida = false;
+    r.valorAnterior = null;
+    r.nota = '';
+  }
+  renderWrSecondaryPhaseEntries();
+  refreshWinding();
+}
+
+function updateWrSecondaryNote_(phaseKey, value) {
+  state.wr.secondary.phases[phaseKey].nota = value;
+  refreshWindingLight_();
+}
+
+function updateWrSecondaryTemp(value) {
+  var v = parseDecimal_(value); if (isNaN(v)) v = 0;
+  state.wr.secondary.windingTemperatureC = v;
+  refreshWindingLight_();
+}
+
+function addWrTap() {
+  var existing = Object.keys(state.wr.readings).map(Number);
+  var configured = tapPositions();
+  var gaps = configured.filter(function (p) { return existing.indexOf(p) === -1; });
+  var nextPos = gaps.length ? Math.min.apply(null, gaps) : (existing.length ? Math.max.apply(null, existing) + 1 : 1);
+  state.wr.readings[nextPos] = { windingTemperatureC: state.wr.readings[state.wr.currentTap].windingTemperatureC, phases: defaultWrPhases_() };
+  selectWrTap(nextPos);
+}
+
+function removeWrTap() {
+  var keys = Object.keys(state.wr.readings).map(Number);
+  if (keys.length <= 1) return;
+  delete state.wr.readings[state.wr.currentTap];
+  var remaining = Object.keys(state.wr.readings).map(Number).sort(function (a, b) { return a - b; });
+  selectWrTap(remaining[0]);
+}
+
+/** Desbalance entre fases — misma fórmula para el primario (por TAP) y el
+ *  secundario (una sola medición): reusada en vez de duplicada. */
+/** 2026-10-01: espejo exacto de computePhaseUnbalance_ en Código.gs (cascada
+ *  de 3 niveles: ≤2% APROBADO, 2-5% OBSERVADO, >5% RECHAZADO — ver
+ *  UNBALANCE_OBSERVE_THRESHOLD/UNBALANCE_THRESHOLD) — esta es solo la vista
+ *  previa LOCAL, el veredicto real/oficial sigue siendo el que calcula el
+ *  servidor al enviar la prueba. */
+function computePhaseUnbalancePreview_(phases) {
+  var keys = Object.keys(phases);
+  var values = keys.map(function (k) { return phases[k].resistanceOhm; });
+  var avg = values.reduce(function (a, b) { return a + b; }, 0) / values.length;
+  var rows = keys.map(function (k) {
+    var dev = avg !== 0 ? ((phases[k].resistanceOhm - avg) / avg) * 100 : 0;
+    var absDev = Math.abs(dev);
+    var status = absDev > UNBALANCE_THRESHOLD ? 'RECHAZADO' : (absDev > UNBALANCE_OBSERVE_THRESHOLD ? 'OBSERVADO' : 'APROBADO');
+    return { key: k, value: phases[k].resistanceOhm, deviation: dev, status: status };
+  });
+  var maxUnbalance = rows.length > 1 ? Math.max.apply(null, rows.map(function (r) { return Math.abs(r.deviation); })) : 0;
+  var verdict = rows.some(function (r) { return r.status === 'RECHAZADO'; }) ? 'RECHAZADO'
+    : rows.some(function (r) { return r.status === 'OBSERVADO'; }) ? 'OBSERVADO' : 'APROBADO';
+  return { rows: rows, average: avg, maxUnbalance: maxUnbalance, verdict: verdict };
+}
+
+function computeWindingPreview(p) {
+  return computePhaseUnbalancePreview_(state.wr.readings[p].phases);
+}
+
+function computeWindingSecondaryPreview() {
+  return computePhaseUnbalancePreview_(state.wr.secondary.phases);
+}
+
+/** 2026-10-01: clases compartidas entre primario/secundario para el 3er
+ *  nivel OBSERVADO — evita duplicar el mismo ternario 2 veces. */
+function unbalanceRowCls_(status) {
+  return status === 'APROBADO' ? 'ok' : (status === 'OBSERVADO' ? 'warn' : 'bad');
+}
+function unbalanceBannerCls_(verdict) {
+  return verdict === 'APROBADO' ? 'success' : (verdict === 'OBSERVADO' ? 'warning' : 'danger');
+}
+
+function renderWindingPreview() {
+  var result = computeWindingPreview(state.wr.currentTap);
+  document.getElementById('wrPreviewRows').innerHTML = result.rows.map(function (r) {
+    return '<div class="preview-row"><span class="phase-name">' + phaseDisplayLabel_(r.key) + '</span>' +
+      '<span class="num">' + r.value.toFixed(4) + ' &Omega; &middot; prom. ' + result.average.toFixed(4) + ' &Omega;</span>' +
+      '<span class="err ' + unbalanceRowCls_(r.status) + '">' + (r.deviation >= 0 ? '+' : '') + r.deviation.toFixed(2) + ' %</span></div>';
+  }).join('');
+  var banner = document.getElementById('wrVerdictBanner');
+  banner.className = 'verdict-banner ' + unbalanceBannerCls_(result.verdict);
+  banner.innerHTML = 'Veredicto TAP ' + state.wr.currentTap + ': ' + result.verdict +
+    '<span class="tol">desbalance máx. ' + result.maxUnbalance.toFixed(2) + ' % &middot; ≤2% aprobado · 2-5% observado · >5% rechazado</span>';
+}
+
+function renderWindingSecondaryPreview() {
+  var result = computeWindingSecondaryPreview();
+  var rowsEl = document.getElementById('wrSecondaryPreviewRows');
+  if (!rowsEl) return;
+  rowsEl.innerHTML = result.rows.map(function (r) {
+    return '<div class="preview-row"><span class="phase-name">' + phaseDisplayLabel_(r.key) + '</span>' +
+      '<span class="num">' + r.value.toFixed(4) + ' &Omega; &middot; prom. ' + result.average.toFixed(4) + ' &Omega;</span>' +
+      '<span class="err ' + unbalanceRowCls_(r.status) + '">' + (r.deviation >= 0 ? '+' : '') + r.deviation.toFixed(2) + ' %</span></div>';
+  }).join('');
+  var banner = document.getElementById('wrSecondaryVerdictBanner');
+  banner.className = 'verdict-banner ' + unbalanceBannerCls_(result.verdict);
+  banner.innerHTML = 'Veredicto secundario: ' + result.verdict +
+    '<span class="tol">desbalance máx. ' + result.maxUnbalance.toFixed(2) + ' % &middot; ≤2% aprobado · 2-5% observado · >5% rechazado</span>';
+}
+
+/** Punto 4 (2026-09-13): `measurements`/`secondary` solo se incluyen si su
+ *  sección está marcada — un `[]`/`null` explícito, no un objeto en ceros,
+ *  para que calculateWindingResistance_ en el backend sepa que de verdad
+ *  no se probó, no que se probó y dio cero. */
+function buildWindingRequestBody() {
+  var taps = Object.keys(state.wr.readings).map(Number).sort(function (a, b) { return a - b; });
+  var conDatos = taps.filter(function (p) { var f = state.wr.readings[p].phases || {}; return Object.keys(f).some(function (k) { return f[k].resistanceOhm > 0; }); });
+  if (conDatos.length) taps = conDatos;   // una toma que solo se abrió, sin digitar nada, no se envía
+  return {
+    transformer_id: state.currentTransformerId,
+    instrument_used: document.getElementById('wrInstrument').value,
+    operador_nombre: getOperatorName_(),
+    temperatura_ambiente: document.getElementById('wrTempAmbiente').value,
+    humedad_relativa: document.getElementById('wrHumedad').value,
+    readings: {
+      measurements: state.wr.primario_realizado !== false ? taps.map(function (p) {
+        var tap = state.wr.readings[p];
+        return { tapPosition: p, windingTemperatureC: tap.windingTemperatureC, phases: tap.phases };
+      }) : [],
+      secondary: state.wr.secundario_realizado !== false
+        ? { windingTemperatureC: state.wr.secondary.windingTemperatureC, phases: state.wr.secondary.phases }
+        : null
+    }
+  };
+}
+
+function refreshWinding() {
+  renderWrTapChips();
+  renderWrPhaseEntries();
+  renderWrSecondaryPhaseEntries();
+  refreshWindingLight_();
+}
+
+/** Bug real reportado por el usuario (2026-09-26, cliente probando desde
+ *  celular): cada tecla escrita en un campo de valor llamaba a
+ *  `refreshWinding()`, que reconstruye TODO el HTML de las filas
+ *  (`renderWrPhaseEntries`/`renderWrSecondaryPhaseEntries`/
+ *  `renderWrTapChips`) — eso reemplaza el `<input>` con foco por un
+ *  nodo NUEVO, así que el teclado del celular se cerraba después de
+ *  CADA carácter. Los manejadores de texto (`updateWrPhase`/
+ *  `updateWrTemp`/`updateWrNote_`/etc.) ya no llaman a `refreshWinding()`
+ *  completo — solo a esta versión liviana (actualiza la vista previa y
+ *  guarda el borrador, nunca reconstruye los `<input>` ya en pantalla).
+ *  `refreshWinding()` completo se reserva para cambios ESTRUCTURALES
+ *  (cambiar de TAP, activar/desactivar Primario o Secundario) donde SÍ
+ *  hace falta reconstruir. Mismo patrón que TTR (`refreshTtr()`), que
+ *  nunca tuvo este bug porque ya separaba las 2 cosas. */
+function refreshWindingLight_() {
+  renderWindingPreview();
+  renderWindingSecondaryPreview();
+  saveDraft_('ah_draft_wr_' + state.currentTransformerId, {
+    readings: state.wr.readings,
+    secondary: state.wr.secondary,
+    primario_realizado: state.wr.primario_realizado,
+    secundario_realizado: state.wr.secundario_realizado,
+    // Unidad de captura de cada lado (los valores van siempre en Ω).
+    resistanceUnitPrimary: state.wr.resistanceUnitPrimary,
+    resistanceUnitSecondary: state.wr.resistanceUnitSecondary
+  });
+}
+
+function submitWinding() {
+  var btn = document.getElementById('submitWrBtn');
+  var status = document.getElementById('wrSubmitStatus');
+  var editingId = state.editingDraftTestId && state.editingTestType === 'RESISTENCIA_DEVANADOS' ? state.editingDraftTestId : null;
+
+  if (state.wr.primario_realizado === false && state.wr.secundario_realizado === false) {
+    setStatus_(status, 'Marca al menos Primario o Secundario antes de enviar', false, true);
+    return;
+  }
+
+  btn.disabled = true;
+  setStatus_(status, editingId ? 'Guardando cambios…' : 'Enviando…', false);
+
+  readFileAsBase64_(document.getElementById('wrEvidence'))
+    .then(function (evidence) {
+      var body = buildWindingRequestBody();
+      warnIfInstrumentExpired_(body.instrument_used);
+      if (evidence) { body.file_base64 = evidence.base64; body.file_mime_type = evidence.mimeType; }
+      if (editingId) { body.id = editingId; return callApi('updateTestDraft', 'POST', body); }
+      return callApi('submitWindingResistanceTest', 'POST', body);
+    })
+    .then(function (data) {
+      setStatus_(status, (editingId ? 'Borrador actualizado · veredicto preliminar: ' : 'Guardada como borrador · veredicto preliminar: ') + data.calculated_results.overallVerdict + ' · pendiente de certificación', true);
+      clearDraft_('ah_draft_wr_' + state.currentTransformerId);
+      state.editingDraftTestId = data.id || editingId; state.editingTestType = 'RESISTENCIA_DEVANADOS';   // guardar de nuevo actualiza esta prueba, no crea otra
+      return callApi('listTests', 'GET', { transformer_id: state.currentTransformerId });
+    })
+    .then(function (tests) {
+      state.currentTests = tests || [];
+      saveDraft_('ah_cache_tests_' + state.currentTransformerId, state.currentTests);
+      renderDetail();
+      if (editingId) showView('detail');
+    })
+    .catch(function (err) {
+      // Las lecturas quedan intactas en state.wr.readings y en el borrador local: el técnico puede reintentar sin volver a digitar.
+      if (!err || (err.status !== 402 && err.status !== 403)) setStatus_(status, formatNetworkAwareError_(err || {}), false, true);
+    })
+    .then(function () { btn.disabled = false; });
+}
+
+// ---------------------------------------------------------------
+// Formulario de Aceite Dieléctrico
+// ---------------------------------------------------------------
+
+function renderOilFormContext() {
+  var t = state.currentTransformer;
+  var editing = state.editingDraftTestId && state.editingTestType === 'ACEITE_DIELECTRICO';
+  document.getElementById('oilFormSubtitle').innerHTML = escapeHtml_(t.serial_number + ' · marca solo las secciones que apliquen a esta visita') +
+    (editing ? ' · <strong>Editando borrador existente</strong> · <a href="#" onclick="event.preventDefault(); cancelEditDraft_();">Cancelar edición</a>' : '');
+  document.getElementById('oilTenantChip').textContent = state.username + ' · ' + state.role;
+  document.getElementById('submitOilBtn').textContent = editing ? 'Guardar cambios en el borrador' : 'Enviar prueba de aceite';
+}
+
+/** Genera los campos repetitivos de DGA (9 gases) y PCB (7 Aroclores) una sola vez —
+ *  se llama en DOMContentLoaded, no en cada apertura del formulario. */
+function buildOilDgaGrid_() {
+  var grid = document.getElementById('oilDgaGrid');
+  if (!grid || grid.childElementCount) return;
+  grid.innerHTML = OIL_DGA_GASES.map(function (g) {
+    return '<div class="field"><label>' + g.label + ' (ppm)</label>' +
+      '<input class="mono" id="oilDga_' + g.key + '" type="text" inputmode="decimal" pattern="[0-9]*[.,]?[0-9]*" oninput="refreshOil()"></div>';
+  }).join('');
+}
+function buildOilPcbGrid_() {
+  var grid = document.getElementById('oilPcbGrid');
+  if (!grid || grid.childElementCount) return;
+  grid.innerHTML = OIL_PCB_AROCLORES.map(function (key) {
+    return '<div class="field"><label>Aroclor ' + key.split('_')[1] + ' (ppm)</label>' +
+      '<input class="mono" id="oilPcb_' + key + '" type="text" inputmode="decimal" pattern="[0-9]*[.,]?[0-9]*" oninput="refreshOil()"></div>';
+  }).join('');
+}
+
+function emptyOilState_() {
+  return {
+    sampleBy: '', sampleDate: '',
+    temperatura_aceite_c: null, humedad_relativa_pct: null, temperatura_laboratorio_c: null,
+    fisicoquimico_realizado: false, dga_realizado: false, pcb_realizado: false,
+    agua_ppm: null, rigidez_dielectrica_kv: null, tension_interfacial_dinas_cm: null,
+    numero_acido_mg_koh_g: null, densidad_relativa: null, color_astm: '', examen_visual: '',
+    dga: {}, pcb: {}
+  };
+}
+
+function resetOilStateFromTransformer() {
+  var draft = loadDraft_('ah_draft_oil_' + state.currentTransformerId);
+  state.oil = draft || emptyOilState_();
+  var certificateInput = document.getElementById('oilCertificate');
+  if (certificateInput) certificateInput.value = '';
+  if (!state.oil.dga) state.oil.dga = {};
+  if (!state.oil.pcb) state.oil.pcb = {};
+
+  document.getElementById('oilSampleBy').value = state.oil.sampleBy || '';
+  document.getElementById('oilSampleDate').value = state.oil.sampleDate || '';
+  document.getElementById('oilTempAceite').value = state.oil.temperatura_aceite_c != null ? state.oil.temperatura_aceite_c : '';
+  document.getElementById('oilHumedadRelativa').value = state.oil.humedad_relativa_pct != null ? state.oil.humedad_relativa_pct : '';
+  document.getElementById('oilTempLaboratorio').value = state.oil.temperatura_laboratorio_c != null ? state.oil.temperatura_laboratorio_c : '';
+
+  document.getElementById('oilSectionFisicoquimico').checked = !!state.oil.fisicoquimico_realizado;
+  document.getElementById('oilBodyFisicoquimico').hidden = !state.oil.fisicoquimico_realizado;
+  document.getElementById('oilAgua').value = state.oil.agua_ppm != null ? state.oil.agua_ppm : '';
+  document.getElementById('oilRigidez').value = state.oil.rigidez_dielectrica_kv != null ? state.oil.rigidez_dielectrica_kv : '';
+  document.getElementById('oilTension').value = state.oil.tension_interfacial_dinas_cm != null ? state.oil.tension_interfacial_dinas_cm : '';
+  document.getElementById('oilAcidez').value = state.oil.numero_acido_mg_koh_g != null ? state.oil.numero_acido_mg_koh_g : '';
+  document.getElementById('oilDensidad').value = state.oil.densidad_relativa != null ? state.oil.densidad_relativa : '';
+  document.getElementById('oilColorAstm').value = state.oil.color_astm || '';
+  document.getElementById('oilExamenVisual').value = state.oil.examen_visual || '';
+
+  document.getElementById('oilSectionDga').checked = !!state.oil.dga_realizado;
+  document.getElementById('oilBodyDga').hidden = !state.oil.dga_realizado;
+  OIL_DGA_GASES.forEach(function (g) {
+    var el = document.getElementById('oilDga_' + g.key);
+    if (el) el.value = state.oil.dga[g.key] != null ? state.oil.dga[g.key] : '';
+  });
+
+  document.getElementById('oilSectionPcb').checked = !!state.oil.pcb_realizado;
+  document.getElementById('oilBodyPcb').hidden = !state.oil.pcb_realizado;
+  OIL_PCB_AROCLORES.forEach(function (key) {
+    var el = document.getElementById('oilPcb_' + key);
+    if (el) el.value = state.oil.pcb[key] != null ? state.oil.pcb[key] : '';
+  });
+}
+
+function toggleOilSection_(section) {
+  var checkboxIds = { fisicoquimico: 'oilSectionFisicoquimico', dga: 'oilSectionDga', pcb: 'oilSectionPcb' };
+  var bodyIds = { fisicoquimico: 'oilBodyFisicoquimico', dga: 'oilBodyDga', pcb: 'oilBodyPcb' };
+  var checked = document.getElementById(checkboxIds[section]).checked;
+  document.getElementById(bodyIds[section]).hidden = !checked;
+  state.oil[section + '_realizado'] = checked;
+  refreshOil();
+}
+
+/** Debe replicar EXACTAMENTE calculateOilAnalysis_ en Código.gs: misma matriz de
+ *  Fisicoquímico, mismo umbral de PCB, mismo criterio de "más severo gana" para
+ *  combinar hasta dos veredictos (Fisicoquímico + PCB) en un solo overallVerdict.
+ *  DGA nunca aporta veredicto — es solo captura de datos. */
+function calculateOilPreview_(readings) {
+  var sections = {};
+  var overallVerdict = null;
+  var overallSeverity = 0;
+  function consider(verdict, severity) {
+    if (severity > overallSeverity) { overallSeverity = severity; overallVerdict = verdict; }
+  }
+
+  if (readings.fisicoquimico_realizado) {
+    var rigidez = readings.rigidez_dielectrica_kv, agua = readings.agua_ppm,
+      acidez = readings.numero_acido_mg_koh_g, tension = readings.tension_interfacial_dinas_cm;
+    var isNum = function (v) { return typeof v === 'number' && !isNaN(v); };
+    var anyFqValue = isNum(rigidez) || isNum(agua) || isNum(acidez) || isNum(tension);
+    if (anyFqValue) {
+      // Cada umbral solo se evalúa si su parámetro fue capturado: un análisis
+      // parcial (p. ej. solo rigidez + acidez) igual puede detectar un problema
+      // real, y nunca bloquea el envío — refleja calculateOilAnalysis_ del backend.
+      var complete = isNum(rigidez) && isNum(agua) && isNum(acidez) && isNum(tension);
+      var fqVerdict, fqSeverity;
+      if ((isNum(acidez) && acidez >= OIL_ACIDEZ_MAX) || (isNum(tension) && tension <= OIL_TENSION_INTERFACIAL_MIN)) { fqVerdict = 'REQUIERE REGENERACIÓN / CAMBIO'; fqSeverity = 3; }
+      else if ((isNum(rigidez) && rigidez <= OIL_RIGIDEZ_MIN) || (isNum(agua) && agua >= OIL_HUMEDAD_MAX)) { fqVerdict = 'REQUIERE TERMOVACÍO'; fqSeverity = 2; }
+      else { fqVerdict = complete ? 'APROBADO' : 'APROBADO (datos parciales)'; fqSeverity = 1; }
+      sections.fisicoquimico = { verdict: fqVerdict, complete: complete };
+      consider(fqVerdict, fqSeverity);
+    } else {
+      sections.fisicoquimico = { verdict: 'Sin datos', complete: false };
+    }
+  }
+
+  if (readings.dga_realizado) {
+    sections.dga = { registrado: true };
+  }
+
+  if (readings.pcb_realizado) {
+    var total = 0;
+    OIL_PCB_AROCLORES.forEach(function (key) {
+      var v = readings[key];
+      if (typeof v === 'number' && !isNaN(v)) total += v;
+    });
+    var contaminado = total >= OIL_PCB_LIMITE_PPM;
+    var pcbVerdict = contaminado ? 'Contaminado — requiere manejo especial (Res. 222 de 2011, MinAmbiente)' : 'No contaminado';
+    sections.pcb = { totalPcbPpm: total, verdict: pcbVerdict };
+    consider(pcbVerdict, contaminado ? 3 : 1);
+  }
+
+  if (!overallVerdict && (readings.fisicoquimico_realizado || readings.dga_realizado || readings.pcb_realizado)) {
+    overallVerdict = 'REGISTRADO';
+  }
+
+  return { sections: sections, overallVerdict: overallVerdict };
+}
+
+function renderOilPreview() {
+  var readings = buildOilRequestBody().readings;
+  var result = calculateOilPreview_(readings);
+  var rows = [];
+
+  if (state.oil.fisicoquimico_realizado) {
+    var fq = result.sections.fisicoquimico;
+    var fqCls = fq.verdict === 'Sin datos' ? 'pending' : (fq.verdict.indexOf('APROBADO') === 0 ? 'ok' : 'bad');
+    rows.push(['Fisicoquímico', fq.verdict, fqCls]);
+  }
+  if (state.oil.dga_realizado) {
+    rows.push(['DGA', 'Registrado (sin veredicto automático)', 'pending']);
+  }
+  if (state.oil.pcb_realizado) {
+    var pcb = result.sections.pcb;
+    rows.push(['PCB · Total', pcb.totalPcbPpm.toFixed(2) + ' ppm', 'pending']);
+    rows.push(['PCB · Veredicto', pcb.verdict, pcb.verdict === 'No contaminado' ? 'ok' : 'bad']);
+    document.getElementById('oilPcbTotal').textContent = pcb.totalPcbPpm.toFixed(2) + ' ppm';
+    document.getElementById('oilPcbVerdictLabel').textContent = pcb.verdict;
+  }
+
+  document.getElementById('oilPreviewRows').innerHTML = rows.length
+    ? rows.map(function (r) {
+        return '<div class="preview-row"><span class="phase-name">' + r[0] + '</span><span class="num"></span>' +
+          '<span class="err ' + r[2] + '">' + r[1] + '</span></div>';
+      }).join('')
+    : '<div class="empty-note">Activa al menos una sección para ver la vista previa.</div>';
+
+  var banner = document.getElementById('oilVerdictBanner');
+  if (!result.overallVerdict) {
+    banner.className = 'verdict-banner';
+    banner.innerHTML = 'Activa al menos una sección';
+    return;
+  }
+  var bannerCls = 'verdict-banner';
+  if (result.overallVerdict === 'APROBADO' || result.overallVerdict === 'No contaminado') bannerCls += ' success';
+  else if (result.overallVerdict === 'REQUIERE TERMOVACÍO') bannerCls += ' warning';
+  else if (result.overallVerdict === 'REQUIERE REGENERACIÓN / CAMBIO' || result.overallVerdict.indexOf('Contaminado') === 0) bannerCls += ' danger';
+  banner.className = bannerCls;
+  banner.innerHTML = 'Dictamen: ' + result.overallVerdict;
+}
+
+function parseOilNum_(id) {
+  var el = document.getElementById(id);
+  if (!el) return null;
+  var v = parseDecimal_(el.value);
+  return isNaN(v) ? null : v;
+}
+
+/** Cada sección desactivada envía sus campos en null (nunca 0 por defecto) — un 0 en
+ *  número ácido o en un Aroclor es un dato real, no debe confundirse con "no medido". */
+function buildOilRequestBody() {
+  var readings = {
+    fisicoquimico_realizado: !!state.oil.fisicoquimico_realizado,
+    dga_realizado: !!state.oil.dga_realizado,
+    pcb_realizado: !!state.oil.pcb_realizado,
+    sample_taken_by: state.oil.sampleBy || null,
+    sample_date: state.oil.sampleDate || null,
+    temperatura_aceite_c: state.oil.temperatura_aceite_c != null ? state.oil.temperatura_aceite_c : null,
+    humedad_relativa_pct: state.oil.humedad_relativa_pct != null ? state.oil.humedad_relativa_pct : null,
+    temperatura_laboratorio_c: state.oil.temperatura_laboratorio_c != null ? state.oil.temperatura_laboratorio_c : null
+  };
+
+  if (state.oil.fisicoquimico_realizado) {
+    readings.agua_ppm = state.oil.agua_ppm;
+    readings.rigidez_dielectrica_kv = state.oil.rigidez_dielectrica_kv;
+    readings.tension_interfacial_dinas_cm = state.oil.tension_interfacial_dinas_cm;
+    readings.numero_acido_mg_koh_g = state.oil.numero_acido_mg_koh_g;
+    readings.densidad_relativa = state.oil.densidad_relativa;
+    readings.color_astm = state.oil.color_astm || null;
+    readings.examen_visual = state.oil.examen_visual || null;
+  } else {
+    readings.agua_ppm = null;
+    readings.rigidez_dielectrica_kv = null;
+    readings.tension_interfacial_dinas_cm = null;
+    readings.numero_acido_mg_koh_g = null;
+    readings.densidad_relativa = null;
+    readings.color_astm = null;
+    readings.examen_visual = null;
+  }
+
+  OIL_DGA_GASES.forEach(function (g) {
+    readings[g.key] = state.oil.dga_realizado ? state.oil.dga[g.key] : null;
+  });
+  OIL_PCB_AROCLORES.forEach(function (key) {
+    readings[key] = state.oil.pcb_realizado ? state.oil.pcb[key] : null;
+  });
+
+  return { transformer_id: state.currentTransformerId, operador_nombre: getOperatorName_(), readings: readings };
+}
+
+function refreshOil() {
+  state.oil.sampleBy = document.getElementById('oilSampleBy').value.trim();
+  state.oil.sampleDate = document.getElementById('oilSampleDate').value;
+  state.oil.temperatura_aceite_c = parseOilNum_('oilTempAceite');
+  state.oil.humedad_relativa_pct = parseOilNum_('oilHumedadRelativa');
+  state.oil.temperatura_laboratorio_c = parseOilNum_('oilTempLaboratorio');
+
+  state.oil.agua_ppm = parseOilNum_('oilAgua');
+  state.oil.rigidez_dielectrica_kv = parseOilNum_('oilRigidez');
+  state.oil.tension_interfacial_dinas_cm = parseOilNum_('oilTension');
+  state.oil.numero_acido_mg_koh_g = parseOilNum_('oilAcidez');
+  state.oil.densidad_relativa = parseOilNum_('oilDensidad');
+  state.oil.color_astm = document.getElementById('oilColorAstm').value || '';
+  state.oil.examen_visual = document.getElementById('oilExamenVisual').value || '';
+
+  OIL_DGA_GASES.forEach(function (g) { state.oil.dga[g.key] = parseOilNum_('oilDga_' + g.key); });
+  OIL_PCB_AROCLORES.forEach(function (key) { state.oil.pcb[key] = parseOilNum_('oilPcb_' + key); });
+
+  renderOilPreview();
+  saveDraft_('ah_draft_oil_' + state.currentTransformerId, state.oil);
+}
+
+function submitOil() {
+  var btn = document.getElementById('submitOilBtn');
+  var status = document.getElementById('oilSubmitStatus');
+  var editingId = state.editingDraftTestId && state.editingTestType === 'ACEITE_DIELECTRICO' ? state.editingDraftTestId : null;
+
+  if (!state.oil.fisicoquimico_realizado && !state.oil.dga_realizado && !state.oil.pcb_realizado) {
+    setStatus_(status, 'Activa al menos una sección (Fisicoquímico, DGA o PCB) antes de enviar', false, true);
+    return;
+  }
+
+  btn.disabled = true;
+  setStatus_(status, editingId ? 'Guardando cambios…' : 'Enviando…', false);
+
+  readFileAsBase64_(document.getElementById('oilCertificate'))
+    .then(function (evidence) {
+      var body = buildOilRequestBody();
+      if (evidence) { body.file_base64 = evidence.base64; body.file_mime_type = evidence.mimeType; }
+      if (editingId) { body.id = editingId; return callApi('updateTestDraft', 'POST', body); }
+      return callApi('submitOilAnalysisTest', 'POST', body);
+    })
+    .then(function (data) {
+      setStatus_(status, (editingId ? 'Borrador actualizado · dictamen preliminar: ' : 'Guardada como borrador · dictamen preliminar: ') + data.calculated_results.overallVerdict + ' · pendiente de certificación', true);
+      clearDraft_('ah_draft_oil_' + state.currentTransformerId);
+      state.editingDraftTestId = data.id || editingId; state.editingTestType = 'ACEITE_DIELECTRICO';   // guardar de nuevo actualiza esta prueba, no crea otra
+      return callApi('listTests', 'GET', { transformer_id: state.currentTransformerId });
+    })
+    .then(function (tests) {
+      state.currentTests = tests || [];
+      saveDraft_('ah_cache_tests_' + state.currentTransformerId, state.currentTests);
+      renderDetail();
+      if (editingId) showView('detail');
+    })
+    .catch(function (err) {
+      // Las lecturas quedan intactas en state.oil y en el borrador local: se puede reintentar sin volver a digitar.
+      if (!err || (err.status !== 402 && err.status !== 403)) setStatus_(status, formatNetworkAwareError_(err || {}), false, true);
+    })
+    .then(function () { btn.disabled = false; });
+}
+
+// ---------------------------------------------------------------
+// Formulario de Resistencia de Aislamiento (Megger) — DAR / IP
+//
+// Réplica en frontend de darRating_/ipRating_ en Código.gs: DAR y umbrales
+// de calculateInsulation_ (backend real). El backend solo necesita
+// readings.measurements[fase] = { r30sMegaohm, r60sMegaohm, r10minMegaohm }
+// — NO existe un campo "1 min" separado de "60 s" (60 s === 1 min), así que
+// solo se captura una vez. La temperatura de devanado se guarda junto a las
+// lecturas para el registro, pero calculateInsulation_ no la usa en el
+// cálculo (documentado también en CLAUDE.md).
+// ---------------------------------------------------------------
+
+function darRating_(dar) {
+  if (dar < 1.0) return 'MALO';
+  if (dar < 1.25) return 'CUESTIONABLE';
+  if (dar < 1.6) return 'BUENO';
+  return 'EXCELENTE';
+}
+function ipRating_(ip) {
+  if (ip < 1.0) return 'MALO';
+  if (ip < 2.0) return 'CUESTIONABLE';
+  if (ip < 4.0) return 'BUENO';
+  return 'EXCELENTE';
+}
+
+/** Las 3 combinaciones de devanado que exige IEEE C57.12.90 para Resistencia
+ *  de Aislamiento — NO son fases del transformador (eso es otro módulo).
+ *  Fijas siempre, sin importar phase_type (monofásico o trifásico): las tres
+ *  combinaciones existen igual en ambos casos. */
+var INSULATION_COMBINATIONS = ['AT-BT', 'AT-Tierra', 'BT-Tierra'];
+
+/** Punto 5 (2026-09-13): cada combinación guarda SIEMPRE los 2 juegos de
+ *  campos (Completo: r30s/r60s/r10min; Simple: resistenciaValor/Unidad) —
+ *  así cambiar de método no pierde lo ya digitado del otro. Cuál juego se
+ *  ENVÍA depende de `state.insulation.metodo` (ver buildInsulationRequestBody). */
+var INSULATION_UNIDADES = ['GΩ', 'MΩ', 'KΩ'];
+
+function defaultInsulationCombinations_() {
+  var p = {};
+  INSULATION_COMBINATIONS.forEach(function (k) {
+    p[k] = { r30sMegaohm: 0, r60sMegaohm: 0, r10minMegaohm: 0, resistenciaValor: 0, resistenciaUnidad: 'MΩ', repetida: false, nota: '', valorAnterior: null };
+  });
+  return p;
+}
+
+/** Bug real reportado por el usuario (2026-09-26): una combinación
+ *  guardada ANTES de que existiera el método "Simple"
+ *  (resistenciaValor/resistenciaUnidad) — sea un borrador local del
+ *  navegador o una prueba en Borrador ya guardada en el servidor — no
+ *  tiene esos 2 campos. El <select> de unidad la muestra igual con
+ *  "GΩ" preseleccionado (por ser la primera opción, sin que nada tenga
+ *  el atributo `selected`), pero el valor real en el estado sigue
+ *  siendo `undefined` — el backend lo rechaza como unidad inválida
+ *  aunque en pantalla se vea una ya elegida. Se completan los campos
+ *  que falten con los mismos valores por defecto de
+ *  `defaultInsulationCombinations_`, sin tocar nada de lo que ya
+ *  traía. Compartida entre `resetInsulationStateFromTransformer`
+ *  (borrador local) y `handleEditTestDraft_` (borrador del servidor) —
+ *  el mismo bug se reprodujo por las 2 vías. */
+function ensureInsulationCombinationsShape_(combinations) {
+  INSULATION_COMBINATIONS.forEach(function (k) {
+    if (!combinations[k]) {
+      combinations[k] = defaultInsulationCombinations_()[k];
+      return;
+    }
+    var r = combinations[k];
+    if (typeof r.resistenciaValor !== 'number') r.resistenciaValor = 0;
+    if (!r.resistenciaUnidad) r.resistenciaUnidad = 'MΩ';
+  });
+  return combinations;
+}
+
+function resetInsulationStateFromTransformer() {
+  var draft = loadDraft_('ah_draft_insulation_' + state.currentTransformerId);
+  state.insulation = draft || { windingTemperatureC: 20, combinations: defaultInsulationCombinations_() };
+  if (!state.insulation.combinations) state.insulation.combinations = defaultInsulationCombinations_();
+  if (!state.insulation.metodo) state.insulation.metodo = 'completo';
+  if (!state.insulation.tension_prueba_v) state.insulation.tension_prueba_v = 1000;
+  ensureInsulationCombinationsShape_(state.insulation.combinations);
+  var evidenceInput = document.getElementById('insulationEvidence');
+  if (evidenceInput) evidenceInput.value = '';
+}
+
+function renderInsulationFormContext() {
+  var t = state.currentTransformer;
+  var editing = state.editingDraftTestId && state.editingTestType === 'AISLAMIENTO';
+  document.getElementById('insulationFormSubtitle').innerHTML = escapeHtml_(t.serial_number + ' · DAR e IP por combinación de devanado') +
+    (editing ? ' · <strong>Editando borrador existente</strong> · <a href="#" onclick="event.preventDefault(); cancelEditDraft_();">Cancelar edición</a>' : '');
+  document.getElementById('insulationTenantChip').textContent = state.username + ' · ' + state.role;
+  document.getElementById('submitInsulationBtn').textContent = editing ? 'Guardar cambios en el borrador' : 'Enviar prueba';
+  document.getElementById('insulationMetodo').value = state.insulation.metodo;
+  document.getElementById('insulationTensionPrueba').value = String(state.insulation.tension_prueba_v);
+}
+
+function updateInsulationMetodo_(value) {
+  state.insulation.metodo = value;
+  refreshInsulation();
+}
+
+function updateInsulationTensionPrueba_(value) {
+  state.insulation.tension_prueba_v = parseInt(value, 10);
+  refreshInsulation();
+}
+
+function renderInsulationCombinationEntries() {
+  var wrap = document.getElementById('insulationCombinationEntries');
+  if (!wrap) return;
+  document.getElementById('insulationTemp').value = state.insulation.windingTemperatureC;
+  var esSimple = state.insulation.metodo === 'simple';
+  wrap.innerHTML = Object.keys(state.insulation.combinations).map(function (k) {
+    var r = state.insulation.combinations[k];
+    if (esSimple) {
+      var unitOptions = INSULATION_UNIDADES.map(function (u) {
+        return '<option value="' + u + '"' + (r.resistenciaUnidad === u ? ' selected' : '') + '>' + u + '</option>';
+      }).join('');
+      return '<div class="phase-entry">' +
+        '<div class="ph-name">' + k + '</div>' +
+        '<div class="field"><label>Resistencia</label><input class="mono" type="text" inputmode="decimal" pattern="[0-9]*[.,]?[0-9]*" value="' + r.resistenciaValor + '" oninput="updateInsulationSimpleValue_(\'' + k + '\', this.value)"></div>' +
+        '<div class="field"><label>Unidad</label><select onchange="updateInsulationSimpleUnidad_(\'' + k + '\', this.value)">' + unitOptions + '</select></div>' +
+        renderRepeatToggle_('toggleInsulationRepeat_', 'updateInsulationNote_', k, r) +
+        '</div>';
+    }
+    return '<div class="phase-entry">' +
+      '<div class="ph-name">' + k + '</div>' +
+      '<div class="field"><label>R 30 s (M&Omega;)</label><input class="mono" type="text" inputmode="decimal" pattern="[0-9]*[.,]?[0-9]*" value="' + r.r30sMegaohm + '" oninput="updateInsulationCombination_(\'' + k + '\', \'r30sMegaohm\', this.value)"></div>' +
+      '<div class="field"><label>R 60 s / 1 min (M&Omega;)</label><input class="mono" type="text" inputmode="decimal" pattern="[0-9]*[.,]?[0-9]*" value="' + r.r60sMegaohm + '" oninput="updateInsulationCombination_(\'' + k + '\', \'r60sMegaohm\', this.value)"></div>' +
+      '<div class="field"><label>R 10 min (M&Omega;)</label><input class="mono" type="text" inputmode="decimal" pattern="[0-9]*[.,]?[0-9]*" value="' + r.r10minMegaohm + '" oninput="updateInsulationCombination_(\'' + k + '\', \'r10minMegaohm\', this.value)"></div>' +
+      renderRepeatToggle_('toggleInsulationRepeat_', 'updateInsulationNote_', k, r) +
+      '</div>';
+  }).join('');
+}
+
+function updateInsulationCombination_(key, field, value) {
+  var v = parseDecimal_(value); if (isNaN(v)) v = 0;
+  state.insulation.combinations[key][field] = v;
+  refreshInsulationLight_();
+}
+
+function updateInsulationSimpleValue_(key, value) {
+  var v = parseDecimal_(value); if (isNaN(v)) v = 0;
+  state.insulation.combinations[key].resistenciaValor = v;
+  refreshInsulationLight_();
+}
+
+function updateInsulationSimpleUnidad_(key, value) {
+  state.insulation.combinations[key].resistenciaUnidad = value;
+  refreshInsulationLight_();
+}
+
+function toggleInsulationRepeat_(key, checked) {
+  var r = state.insulation.combinations[key];
+  if (checked) {
+    r.valorAnterior = {
+      r30sMegaohm: r.r30sMegaohm, r60sMegaohm: r.r60sMegaohm, r10minMegaohm: r.r10minMegaohm,
+      resistenciaValor: r.resistenciaValor, resistenciaUnidad: r.resistenciaUnidad
+    };
+    r.repetida = true;
+  } else {
+    r.repetida = false;
+    r.valorAnterior = null;
+    r.nota = '';
+  }
+  renderInsulationCombinationEntries();
+  refreshInsulation();
+}
+
+function updateInsulationNote_(key, value) {
+  state.insulation.combinations[key].nota = value;
+  refreshInsulationLight_();
+}
+
+function updateInsulationTemp(value) {
+  var v = parseDecimal_(value); if (isNaN(v)) v = 0;
+  state.insulation.windingTemperatureC = v;
+  refreshInsulationLight_();
+}
+
+function computeInsulationPreview() {
+  var keys = Object.keys(state.insulation.combinations);
+  if (state.insulation.metodo === 'simple') {
+    var simpleRows = keys.map(function (k) {
+      var r = state.insulation.combinations[k];
+      return { key: k, resistenciaValor: r.resistenciaValor, resistenciaUnidad: r.resistenciaUnidad };
+    });
+    return { rows: simpleRows, verdict: 'REGISTRADO' };
+  }
+  var hasMalo = false, hasCuestionable = false;
+  var rows = keys.map(function (k) {
+    var r = state.insulation.combinations[k];
+    var dar = r.r30sMegaohm > 0 ? (r.r60sMegaohm / r.r30sMegaohm) : 0;
+    var ip = r.r60sMegaohm > 0 ? (r.r10minMegaohm / r.r60sMegaohm) : 0;
+    var dRating = darRating_(dar);
+    var iRating = ipRating_(ip);
+    if (dRating === 'MALO' || iRating === 'MALO') hasMalo = true;
+    if (dRating === 'CUESTIONABLE' || iRating === 'CUESTIONABLE') hasCuestionable = true;
+    return { key: k, dar: dar, darRating: dRating, ip: ip, ipRating: iRating };
+  });
+  var verdict = hasMalo ? 'RECHAZADO' : (hasCuestionable ? 'OBSERVADO' : 'APROBADO');
+  return { rows: rows, verdict: verdict };
+}
+
+function ratingClass_(rating) {
+  if (rating === 'MALO') return 'bad';
+  if (rating === 'CUESTIONABLE') return 'warn';
+  return 'ok';
+}
+
+function renderInsulationPreview() {
+  var result = computeInsulationPreview();
+  var esSimple = state.insulation.metodo === 'simple';
+  document.getElementById('insulationPreviewRows').innerHTML = result.rows.map(function (r) {
+    if (esSimple) {
+      return '<div class="preview-row"><span class="phase-name">' + phaseDisplayLabel_(r.key) + '</span>' +
+        '<span class="num">' + r.resistenciaValor + ' ' + r.resistenciaUnidad + '</span></div>';
+    }
+    return '<div class="preview-row"><span class="phase-name">' + phaseDisplayLabel_(r.key) + '</span>' +
+      '<span class="num">DAR = ' + r.dar.toFixed(2) + '</span>' +
+      '<span class="err ' + ratingClass_(r.darRating) + '">' + r.darRating + '</span></div>' +
+      '<div class="preview-row"><span class="phase-name">' + r.key + '</span>' +
+      '<span class="num">IP = ' + r.ip.toFixed(2) + '</span>' +
+      '<span class="err ' + ratingClass_(r.ipRating) + '">' + r.ipRating + '</span></div>';
+  }).join('');
+  var banner = document.getElementById('insulationVerdictBanner');
+  if (esSimple) {
+    banner.className = 'verdict-banner';
+    banner.innerHTML = 'Lecturas registradas (método simple, sin DAR/IP)';
+  } else {
+    banner.className = 'verdict-banner ' + (result.verdict === 'APROBADO' ? 'success' : result.verdict === 'OBSERVADO' ? 'warning' : 'danger');
+    banner.innerHTML = 'Veredicto: ' + result.verdict;
+  }
+}
+
+function buildInsulationRequestBody() {
+  var esSimple = state.insulation.metodo === 'simple';
+  var measurements = {};
+  Object.keys(state.insulation.combinations).forEach(function (k) {
+    var r = state.insulation.combinations[k];
+    var nota = r.repetida ? (r.nota || '') : null;
+    var valorAnterior = r.repetida ? r.valorAnterior : null;
+    measurements[k] = esSimple
+      ? { resistenciaValor: r.resistenciaValor, resistenciaUnidad: r.resistenciaUnidad, nota: nota, valorAnterior: valorAnterior }
+      : { r30sMegaohm: r.r30sMegaohm, r60sMegaohm: r.r60sMegaohm, r10minMegaohm: r.r10minMegaohm, nota: nota, valorAnterior: valorAnterior };
+  });
+  return {
+    transformer_id: state.currentTransformerId,
+    instrument_used: document.getElementById('insulationInstrument').value,
+    operador_nombre: getOperatorName_(),
+    temperatura_ambiente: document.getElementById('insulationTempAmbiente').value,
+    humedad_relativa: document.getElementById('insulationHumedad').value,
+    readings: {
+      metodo: state.insulation.metodo,
+      tension_prueba_v: state.insulation.tension_prueba_v,
+      windingTemperatureC: state.insulation.windingTemperatureC,
+      measurements: measurements
+    }
+  };
+}
+
+function refreshInsulation() {
+  renderInsulationCombinationEntries();
+  refreshInsulationLight_();
+}
+
+/** Mismo bug y mismo arreglo que refreshWindingLight_ (ver ese comentario)
+ *  — cada tecla escrita llamaba a refreshInsulation() completo, que
+ *  reconstruye el HTML de las filas y le cierra el teclado del celular
+ *  al cliente. Los manejadores de texto usan esta versión liviana. */
+function refreshInsulationLight_() {
+  renderInsulationPreview();
+  saveDraft_('ah_draft_insulation_' + state.currentTransformerId, state.insulation);
+}
+
+function submitInsulation() {
+  var btn = document.getElementById('submitInsulationBtn');
+  var status = document.getElementById('insulationSubmitStatus');
+  var editingId = state.editingDraftTestId && state.editingTestType === 'AISLAMIENTO' ? state.editingDraftTestId : null;
+  btn.disabled = true;
+  setStatus_(status, editingId ? 'Guardando cambios…' : 'Enviando…', false);
+
+  readFileAsBase64_(document.getElementById('insulationEvidence'))
+    .then(function (evidence) {
+      var body = buildInsulationRequestBody();
+      warnIfInstrumentExpired_(body.instrument_used);
+      if (evidence) { body.file_base64 = evidence.base64; body.file_mime_type = evidence.mimeType; }
+      if (editingId) { body.id = editingId; return callApi('updateTestDraft', 'POST', body); }
+      return callApi('submitInsulationTest', 'POST', body);
+    })
+    .then(function (data) {
+      setStatus_(status, (editingId ? 'Borrador actualizado · veredicto preliminar: ' : 'Guardada como borrador · veredicto preliminar: ') + data.calculated_results.overallVerdict + ' · pendiente de certificación', true);
+      clearDraft_('ah_draft_insulation_' + state.currentTransformerId);
+      state.editingDraftTestId = data.id || editingId; state.editingTestType = 'AISLAMIENTO';   // guardar de nuevo actualiza esta prueba, no crea otra
+      return callApi('listTests', 'GET', { transformer_id: state.currentTransformerId });
+    })
+    .then(function (tests) {
+      state.currentTests = tests || [];
+      saveDraft_('ah_cache_tests_' + state.currentTransformerId, state.currentTests);
+      renderDetail();
+      if (editingId) showView('detail');
+    })
+    .catch(function (err) {
+      // Las lecturas quedan intactas en state.insulation y en el borrador local: se puede reintentar sin volver a digitar.
+      if (!err || (err.status !== 402 && err.status !== 403)) setStatus_(status, formatNetworkAwareError_(err || {}), false, true);
+    })
+    .then(function () { btn.disabled = false; });
+}
+
+// ---------------------------------------------------------------
+// Documentos e Informes
+//
+// RBAC: Técnico puede subir (formulario siempre visible), pero NUNCA se le
+// arma la sección de lista/filtro/descarga — ni siquiera se agrega al DOM
+// (mismo criterio que "Sin acceso" en otros módulos). El backend además
+// rechaza listDocuments con 403 si auth.role === 'Tecnico', así que aunque
+// alguien fuerce la llamada desde la consola no obtiene nada.
+// ---------------------------------------------------------------
+
+var DOCUMENT_CATEGORY_LABELS = {
+  CERTIFICADOS: 'Certificados de Pruebas',
+  OFERTAS_CONTRATOS: 'Ofertas y Contratos',
+  GENERALES: 'Documentos Generales'
+};
+
+function renderDocumentsView_() {
+  var body = document.getElementById('documentsViewBody');
+  if (!body) return;
+  var canList = state.role !== 'Tecnico';
+
+  body.innerHTML =
+    '<div class="panel" style="max-width:560px;">' +
+    '<div class="panel-head"><h2>Subir documento</h2><span class="hint">Ofertas/Contratos o Documentos Generales</span></div>' +
+    '<form id="uploadDocumentForm" class="form-field-block" style="align-items:flex-end;">' +
+    '<div class="field" style="flex:1; min-width:200px;"><label>Cliente</label><select id="uploadDocSite" required><option value="">Cargando…</option></select></div>' +
+    '<div class="field" style="min-width:200px;"><label>Categoría</label>' +
+    '<select id="uploadDocCategory" required>' +
+    '<option value="OFERTAS_CONTRATOS">' + DOCUMENT_CATEGORY_LABELS.OFERTAS_CONTRATOS + '</option>' +
+    '<option value="GENERALES">' + DOCUMENT_CATEGORY_LABELS.GENERALES + '</option>' +
+    '</select></div>' +
+    '<div class="field" style="flex:1; min-width:200px;"><label>Archivo</label><input id="uploadDocFile" type="file" required></div>' +
+    '<button class="btn primary" type="submit" id="uploadDocBtn">Subir</button>' +
+    '</form>' +
+    '<div class="status-line" id="uploadDocStatus" hidden style="padding:0 18px 14px;"></div>' +
+    '</div>' +
+    (canList ?
+      '<div class="panel">' +
+      '<div class="panel-head"><h2>Documentos</h2></div>' +
+      '<div class="form-field-block">' +
+      '<div class="field" style="min-width:200px;"><label>Cliente</label><select id="filterDocSite" onchange="applyDocumentFilters_()"><option value="">Todos</option></select></div>' +
+      '<div class="field" style="min-width:200px;"><label>Tipo</label>' +
+      '<select id="filterDocCategory" onchange="applyDocumentFilters_()">' +
+      '<option value="">Todos</option>' +
+      '<option value="CERTIFICADOS">' + DOCUMENT_CATEGORY_LABELS.CERTIFICADOS + '</option>' +
+      '<option value="OFERTAS_CONTRATOS">' + DOCUMENT_CATEGORY_LABELS.OFERTAS_CONTRATOS + '</option>' +
+      '<option value="GENERALES">' + DOCUMENT_CATEGORY_LABELS.GENERALES + '</option>' +
+      '</select></div>' +
+      '<div class="field"><label>Desde</label><input type="date" id="filterDocDateFrom" onchange="applyDocumentFilters_()"></div>' +
+      '<div class="field"><label>Hasta</label><input type="date" id="filterDocDateTo" onchange="applyDocumentFilters_()"></div>' +
+      '</div>' +
+      '<div style="overflow-x:auto;"><table>' +
+      '<thead><tr><th>Nombre</th><th>Tipo</th><th>Cliente</th><th>Fecha</th><th>Subido por</th><th></th></tr></thead>' +
+      '<tbody id="documentsRows"><tr><td colspan="6" class="empty-note">Cargando…</td></tr></tbody>' +
+      '</table></div>' +
+      '</div>'
+      : '');
+
+  document.getElementById('uploadDocumentForm').addEventListener('submit', handleUploadDocumentSubmit);
+
+  callApi('listSites', 'GET', {}).then(function (sites) {
+    state.sites = sites || [];
+    var options = '<option value="">Selecciona…</option>' + state.sites.map(function (s) {
+      return '<option value="' + s.id + '">' + escapeHtml_(s.client_name + ' · ' + s.project_name) + '</option>';
+    }).join('');
+    document.getElementById('uploadDocSite').innerHTML = options;
+    var filterSite = document.getElementById('filterDocSite');
+    if (filterSite) filterSite.innerHTML = '<option value="">Todos</option>' + options.replace('<option value="">Selecciona…</option>', '');
+  });
+
+  if (canList) loadDocumentsAndRender_();
+}
+
+function handleUploadDocumentSubmit(e) {
+  e.preventDefault();
+  var siteId = document.getElementById('uploadDocSite').value;
+  var category = document.getElementById('uploadDocCategory').value;
+  var fileInput = document.getElementById('uploadDocFile');
+  var status = document.getElementById('uploadDocStatus');
+  var btn = document.getElementById('uploadDocBtn');
+  if (!siteId || !fileInput.files[0]) { setStatus_(status, 'Selecciona un cliente y un archivo', false, true); return; }
+
+  btn.disabled = true;
+  setStatus_(status, 'Subiendo…', false);
+
+  readFileAsBase64_(fileInput)
+    .then(function (file) {
+      return callApi('uploadDocument', 'POST', {
+        site_id: siteId,
+        category: category,
+        file_name: fileInput.files[0].name,
+        file_base64: file.base64,
+        file_mime_type: file.mimeType
+      });
+    })
+    .then(function () {
+      setStatus_(status, 'Documento subido correctamente', true);
+      document.getElementById('uploadDocumentForm').reset();
+      if (state.role !== 'Tecnico') loadDocumentsAndRender_();
+    })
+    .catch(function (err) {
+      if (err.status !== 402 && err.status !== 403) setStatus_(status, formatNetworkAwareError_(err), false, true);
+    })
+    .then(function () { btn.disabled = false; });
+}
+
+function loadDocumentsAndRender_() {
+  var tbody = document.getElementById('documentsRows');
+  if (!tbody) return;
+
+  var cached = loadDraft_('ah_cache_documents');
+  if (cached) { state.documents = cached; applyDocumentFilters_(); }
+
+  callApi('listDocuments', 'GET', {})
+    .then(function (docs) {
+      state.documents = docs || [];
+      saveDraft_('ah_cache_documents', state.documents);
+      applyDocumentFilters_();
+    })
+    .catch(function (err) {
+      if (err.status === 402 || err.status === 403) return;
+      if (!cached) tbody.innerHTML = '<tr><td colspan="6" class="empty-note">' + escapeHtml_(formatNetworkAwareError_(err)) + '</td></tr>';
+    });
+}
+
+function applyDocumentFilters_() {
+  var tbody = document.getElementById('documentsRows');
+  if (!tbody) return;
+  var siteFilter = document.getElementById('filterDocSite');
+  var categoryFilter = document.getElementById('filterDocCategory');
+  var dateFromEl = document.getElementById('filterDocDateFrom');
+  var dateToEl = document.getElementById('filterDocDateTo');
+  var siteId = siteFilter ? siteFilter.value : '';
+  var category = categoryFilter ? categoryFilter.value : '';
+  var dateFrom = dateFromEl && dateFromEl.value ? new Date(dateFromEl.value) : null;
+  var dateTo = dateToEl && dateToEl.value ? new Date(dateToEl.value + 'T23:59:59') : null;
+
+  var rows = state.documents.filter(function (d) {
+    if (siteId && d.site_id !== siteId) return false;
+    if (category && d.category !== category) return false;
+    var created = new Date(d.created_at);
+    if (dateFrom && created < dateFrom) return false;
+    if (dateTo && created > dateTo) return false;
+    return true;
+  });
+
+  if (rows.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="6" class="empty-note">No hay documentos que coincidan con el filtro.</td></tr>';
+    return;
+  }
+
+  tbody.innerHTML = rows.slice().reverse().map(function (d) {
+    var site = state.sites.filter(function (s) { return s.id === d.site_id; })[0];
+    var siteLabel = site ? (site.client_name + ' · ' + site.project_name) : '—';
+    return '<tr>' +
+      '<td>' + escapeHtml_(d.file_name) + '</td>' +
+      '<td><span class="pill neutral">' + escapeHtml_(DOCUMENT_CATEGORY_LABELS[d.category] || d.category) + '</span></td>' +
+      '<td>' + escapeHtml_(siteLabel) + '</td>' +
+      '<td>' + fmtDate_(d.created_at) + '</td>' +
+      '<td>' + escapeHtml_(d.uploaded_by || '—') + '</td>' +
+      '<td><a href="' + d.url + '" target="_blank" rel="noopener">Ver / descargar</a></td>' +
+      '</tr>';
+  }).join('');
+}
+
+// ---------------------------------------------------------------
+// Calibraciones — catálogo de instrumentos propios del taller
+//
+// RBAC: Técnico tiene SOLO LECTURA — ve el catálogo y el semáforo, pero
+// renderCalibrationsView_() no arma el formulario de alta/edición ni los
+// botones de eliminar cuando state.role === 'Tecnico' (mismo criterio de
+// "no agregar al DOM" que el resto de "RBAC" en CLAUDE.md). El backend
+// además rechaza con 403 cualquier create/update/delete para Técnico
+// (checkCalibracionesWriteAccess_), así que forzar la llamada desde la
+// consola tampoco funciona. listCalibraciones sí es Full para los 3 roles.
+// ---------------------------------------------------------------
+
+function calibracionEstadoPillClass_(estado) {
+  if (estado === 'Vencido') return 'danger';
+  if (estado === 'Por vencer') return 'warning';
+  return 'success'; // Vigente
+}
+
+function renderCalibrationsView_() {
+  var body = document.getElementById('calibrationsViewBody');
+  if (!body) return;
+  var canWrite = state.role !== 'Tecnico';
+
+  body.innerHTML =
+    (canWrite ?
+      '<div class="panel" style="max-width:720px;">' +
+      '<div class="panel-head"><h2>Nuevo instrumento</h2></div>' +
+      '<form id="createCalibracionForm" class="form-field-block" style="align-items:flex-end;">' +
+      '<div class="field" style="flex:1; min-width:180px;"><label>Modelo</label><input id="newCalModelo" placeholder="Micro-ohmmeter DLRO-10" required></div>' +
+      '<div class="field" style="min-width:160px;"><label>N&uacute;mero de serie</label><input class="mono" id="newCalSerie" required></div>' +
+      '<div class="field" style="min-width:160px;"><label>Fabricante</label><input id="newCalFabricante"></div>' +
+      '<div class="field" style="min-width:180px;"><label>Ente acreditado</label><input id="newCalEnte"></div>' +
+      '<div class="field" style="min-width:160px;"><label>Fecha &uacute;ltima calibraci&oacute;n</label><input type="date" id="newCalFechaUltima"></div>' +
+      '<div class="field" style="min-width:160px;"><label>Fecha pr&oacute;xima calibraci&oacute;n</label><input type="date" id="newCalFechaProxima" required></div>' +
+      '<div class="field" style="min-width:200px;"><label>Certificado (opcional)</label><input id="newCalFile" type="file" accept="application/pdf,image/*"></div>' +
+      '<button class="btn primary" type="submit" id="createCalibracionBtn">Registrar</button>' +
+      '</form>' +
+      '<div class="status-line" id="createCalibracionStatus" hidden style="padding:0 18px 14px;"></div>' +
+      '</div>'
+      : '') +
+    '<div class="panel">' +
+    '<div class="panel-head"><h2>Cat&aacute;logo</h2></div>' +
+    '<div style="overflow-x:auto;"><table>' +
+    '<thead><tr><th>Modelo</th><th>Serie</th><th>Fabricante</th><th>Ente acreditado</th><th>Pr&oacute;xima calibraci&oacute;n</th><th>Estado</th><th></th></tr></thead>' +
+    '<tbody id="calibracionesRows"><tr><td colspan="7" class="empty-note">Cargando&hellip;</td></tr></tbody>' +
+    '</table></div>' +
+    '</div>';
+
+  if (canWrite) document.getElementById('createCalibracionForm').addEventListener('submit', handleCreateCalibracionSubmit);
+  ensureEditCalibracionModalWired_();
+  loadCalibracionesAndRender_();
+}
+
+function loadCalibracionesAndRender_() {
+  var tbody = document.getElementById('calibracionesRows');
+
+  var cached = loadDraft_('ah_cache_calibraciones');
+  if (cached) { state.calibraciones = cached; renderCalibracionesTable_(); }
+
+  callApi('listCalibraciones', 'GET', {})
+    .then(function (calibraciones) {
+      state.calibraciones = calibraciones || [];
+      saveDraft_('ah_cache_calibraciones', state.calibraciones);
+      renderCalibracionesTable_();
+    })
+    .catch(function (err) {
+      if (err.status === 402 || err.status === 403) return;
+      if (!cached && tbody) tbody.innerHTML = '<tr><td colspan="7" class="empty-note">' + escapeHtml_(formatNetworkAwareError_(err)) + '</td></tr>';
+    });
+}
+
+function renderCalibracionesTable_() {
+  var tbody = document.getElementById('calibracionesRows');
+  if (!tbody) return;
+  var canWrite = state.role !== 'Tecnico';
+
+  if (state.calibraciones.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="7" class="empty-note">No hay instrumentos registrados todav&iacute;a.</td></tr>';
+    return;
+  }
+
+  tbody.innerHTML = state.calibraciones.slice().sort(function (a, b) {
+    return String(a.fecha_proxima_calibracion).localeCompare(String(b.fecha_proxima_calibracion));
+  }).map(function (c) {
+    var actions = '<a href="#" onclick="event.preventDefault(); openEditCalibracionModal_(\'' + c.id + '\')">Editar</a>';
+    if (c.certificado_url) actions += ' &middot; <a href="' + c.certificado_url + '" target="_blank" rel="noopener">Certificado</a>';
+    if (canWrite) actions += ' &middot; <a href="#" onclick="event.preventDefault(); handleDeleteCalibracion_(\'' + c.id + '\')">Eliminar</a>';
+    return '<tr>' +
+      '<td>' + escapeHtml_(c.modelo) + '</td>' +
+      '<td class="mono">' + escapeHtml_(c.numero_serie) + '</td>' +
+      '<td>' + escapeHtml_(c.fabricante || '—') + '</td>' +
+      '<td>' + escapeHtml_(c.ente_acreditado || '—') + '</td>' +
+      '<td class="mono">' + fmtDate_(c.fecha_proxima_calibracion) + '</td>' +
+      '<td><span class="pill ' + calibracionEstadoPillClass_(c.estado) + '">' + escapeHtml_(c.estado) + '</span></td>' +
+      '<td>' + (canWrite || c.certificado_url ? actions : '') + '</td>' +
+      '</tr>';
+  }).join('');
+}
+
+function handleCreateCalibracionSubmit(e) {
+  e.preventDefault();
+  var status = document.getElementById('createCalibracionStatus');
+  var btn = document.getElementById('createCalibracionBtn');
+  var payload = {
+    modelo: document.getElementById('newCalModelo').value.trim(),
+    numero_serie: document.getElementById('newCalSerie').value.trim(),
+    fabricante: document.getElementById('newCalFabricante').value.trim(),
+    ente_acreditado: document.getElementById('newCalEnte').value.trim(),
+    fecha_ultima_calibracion: document.getElementById('newCalFechaUltima').value || null,
+    fecha_proxima_calibracion: document.getElementById('newCalFechaProxima').value
+  };
+
+  btn.disabled = true;
+  setStatus_(status, 'Guardando…', false);
+
+  var fileInput = document.getElementById('newCalFile');
+  (fileInput.files[0] ? readFileAsBase64_(fileInput) : Promise.resolve(null))
+    .then(function (file) {
+      if (file) { payload.file_base64 = file.base64; payload.file_mime_type = file.mimeType; }
+      return callApi('createCalibracion', 'POST', payload);
+    })
+    .then(function () {
+      setStatus_(status, 'Instrumento registrado', true);
+      document.getElementById('createCalibracionForm').reset();
+      loadCalibracionesAndRender_();
+    })
+    .catch(function (err) {
+      if (err.status !== 402 && err.status !== 403) setStatus_(status, formatNetworkAwareError_(err), false, true);
+    })
+    .then(function () { btn.disabled = false; });
+}
+
+function openEditCalibracionModal_(id) {
+  var c = state.calibraciones.filter(function (x) { return x.id === id; })[0];
+  if (!c) return;
+  state.currentCalibracionId = id;
+  document.getElementById('editCalModelo').value = c.modelo || '';
+  document.getElementById('editCalSerie').value = c.numero_serie || '';
+  document.getElementById('editCalFabricante').value = c.fabricante || '';
+  document.getElementById('editCalEnte').value = c.ente_acreditado || '';
+  document.getElementById('editCalFechaUltima').value = c.fecha_ultima_calibracion ? String(c.fecha_ultima_calibracion).slice(0, 10) : '';
+  document.getElementById('editCalFechaProxima').value = c.fecha_proxima_calibracion ? String(c.fecha_proxima_calibracion).slice(0, 10) : '';
+  setStatus_(document.getElementById('editCalibracionStatus'), '', false);
+  document.getElementById('editCalibracionModal').classList.add('open');
+  document.getElementById('editCalibracionModalBackdrop').classList.add('open');
+}
+
+function closeEditCalibracionModal_() {
+  document.getElementById('editCalibracionModal').classList.remove('open');
+  document.getElementById('editCalibracionModalBackdrop').classList.remove('open');
+}
+
+function ensureEditCalibracionModalWired_() {
+  var form = document.getElementById('editCalibracionForm');
+  if (form && !form.dataset.wired) {
+    form.dataset.wired = '1';
+    form.addEventListener('submit', handleEditCalibracionSubmit);
+  }
+}
+
+function handleEditCalibracionSubmit(e) {
+  e.preventDefault();
+  var id = state.currentCalibracionId;
+  var status = document.getElementById('editCalibracionStatus');
+  var payload = {
+    id: id,
+    modelo: document.getElementById('editCalModelo').value.trim(),
+    numero_serie: document.getElementById('editCalSerie').value.trim(),
+    fabricante: document.getElementById('editCalFabricante').value.trim(),
+    ente_acreditado: document.getElementById('editCalEnte').value.trim(),
+    fecha_ultima_calibracion: document.getElementById('editCalFechaUltima').value || null,
+    fecha_proxima_calibracion: document.getElementById('editCalFechaProxima').value
+  };
+
+  setStatus_(status, 'Guardando…', false);
+  var fileInput = document.getElementById('editCalFile');
+  (fileInput.files[0] ? readFileAsBase64_(fileInput) : Promise.resolve(null))
+    .then(function (file) {
+      if (file) { payload.file_base64 = file.base64; payload.file_mime_type = file.mimeType; }
+      return callApi('updateCalibracion', 'POST', payload);
+    })
+    .then(function () {
+      closeEditCalibracionModal_();
+      showToast_('Instrumento actualizado', 'success');
+      loadCalibracionesAndRender_();
+    })
+    .catch(function (err) {
+      if (err.status !== 402 && err.status !== 403) setStatus_(status, formatNetworkAwareError_(err), false, true);
+    });
+}
+
+function handleDeleteCalibracion_(id) {
+  var c = state.calibraciones.filter(function (x) { return x.id === id; })[0];
+  if (!c) return;
+  if (!confirm('¿Eliminar el instrumento "' + c.modelo + ' · ' + c.numero_serie + '"? Esta acción no se puede deshacer.')) return;
+  callApi('deleteCalibracion', 'POST', { id: id })
+    .then(function () { loadCalibracionesAndRender_(); showToast_('Instrumento eliminado', 'success'); })
+    .catch(function (err) {
+      if (err.status === 402 || err.status === 403) return;
+      alert('No se pudo eliminar: ' + err.message);
+    });
+}
+
+// ---------------------------------------------------------------
+// instrument_used (TTR/Resistencia de devanados/Resistencia de
+// aislamiento) — cruce NO bloqueante contra el catálogo de Calibraciones.
+// Decisión explícita: el campo sigue siendo texto libre (ver CLAUDE.md,
+// sección "instrument_used" dentro de Calibraciones) — un <datalist>
+// sugiere instrumentos reales mientras se escribe, y una comparación
+// difusa al enviar avisa si el texto coincide con un instrumento Vencido o
+// Por vencer, sin impedir el envío. Aceite dieléctrico no tiene este campo
+// a propósito (no usa un instrumento propio del taller).
+// ---------------------------------------------------------------
+
+/** Carga el catálogo (para la comparación difusa) y llena el <datalist>
+ *  compartido por los 3 formularios. Falla en silencio a propósito: es una
+ *  ayuda opcional, un fallo de red aquí nunca debe interrumpir ni ensuciar
+ *  un formulario de prueba real. */
+function loadInstrumentCatalogForTestForms_() {
+  callApi('listCalibraciones', 'GET', {})
+    .then(function (calibraciones) {
+      state.calibraciones = calibraciones || [];
+      var datalist = document.getElementById('instrumentCatalogList');
+      if (!datalist) return;
+      datalist.innerHTML = state.calibraciones.map(function (c) {
+        var label = c.modelo + (c.numero_serie ? ' · ' + c.numero_serie : '');
+        return '<option value="' + escapeHtml_(label) + '"></option>';
+      }).join('');
+    })
+    .catch(function () { /* silencioso, ver comentario arriba */ });
+}
+
+/** Minúsculas, sin acentos, solo alfanumérico — para que "TTR-2000" y
+ *  "ttr 2000" comparen igual. */
+function normalizeInstrumentText_(s) {
+  return String(s || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+/** Coincidencia difusa por contención de substring (en cualquier
+ *  dirección) contra `modelo` o `numero_serie` normalizados. Exige al
+ *  menos 3 caracteres normalizados a ambos lados de la comparación para no
+ *  disparar falsos positivos con textos cortos. */
+function findMatchingCalibracion_(text) {
+  var normalized = normalizeInstrumentText_(text);
+  if (normalized.length < 3) return null;
+  var match = null;
+  state.calibraciones.forEach(function (c) {
+    if (match) return;
+    var modelo = normalizeInstrumentText_(c.modelo);
+    var serie = normalizeInstrumentText_(c.numero_serie);
+    if (modelo.length >= 3 && (normalized.indexOf(modelo) !== -1 || modelo.indexOf(normalized) !== -1)) { match = c; return; }
+    if (serie.length >= 3 && (normalized.indexOf(serie) !== -1 || serie.indexOf(normalized) !== -1)) { match = c; }
+  });
+  return match;
+}
+
+/** Advertencia NO bloqueante — se llama justo antes de enviar la prueba,
+ *  nunca detiene ni retrasa el envío real. Sin coincidencia o instrumento
+ *  Vigente: no hace nada. */
+function warnIfInstrumentExpired_(instrumentText) {
+  var match = findMatchingCalibracion_(instrumentText);
+  if (!match || (match.estado !== 'Vencido' && match.estado !== 'Por vencer')) return;
+  showToast_(
+    'Instrumento "' + match.modelo + ' · ' + match.numero_serie + '" está ' + match.estado.toLowerCase() + ' en Calibraciones — la prueba se envía igual, revisa su certificado cuando puedas.',
+    'warning',
+    6000
+  );
+}
+
+// ---------------------------------------------------------------
+// Inicialización
+// ---------------------------------------------------------------
+
+document.addEventListener('DOMContentLoaded', function () {
+  document.getElementById('loginForm').addEventListener('submit', handleLoginSubmit);
+  document.getElementById('changePasswordForm').addEventListener('submit', handleChangePasswordSubmit);
+  document.getElementById('createSiteForm').addEventListener('submit', handleCreateSiteSubmit);
+  document.getElementById('createTransformerForm').addEventListener('submit', handleCreateTransformerSubmit);
+  document.getElementById('editSiteForm').addEventListener('submit', handleEditSiteSubmit);
+  document.getElementById('editTransformerForm').addEventListener('submit', handleEditTransformerSubmit);
+  document.getElementById('regenerateReportForm').addEventListener('submit', handleRegenerateReportSubmit_);
+  document.getElementById('operatorNameForm').addEventListener('submit', handleOperatorNameSubmit_);
+
+  document.querySelectorAll('.nav-item[data-view], .bottom-nav-item[data-view], .action-sheet-item[data-view]').forEach(function (el) {
+    el.addEventListener('click', function () { showView(el.dataset.view); });
+  });
+
+  document.getElementById('bottomNavMoreBtn').addEventListener('click', function () { openMoreActionSheet_(); });
+  document.getElementById('testSheetBackdrop').addEventListener('click', function () { closeActionSheet_('testActionSheet'); });
+  document.getElementById('moreSheetBackdrop').addEventListener('click', function () { closeActionSheet_('moreActionSheet'); });
+  document.getElementById('contextModalBackdrop').addEventListener('click', function () { closeContextModal_(); });
+  document.getElementById('editSiteModalBackdrop').addEventListener('click', function () { closeEditSiteModal_(); });
+  document.getElementById('editTransformerModalBackdrop').addEventListener('click', function () { closeEditTransformerModal_(); });
+  document.getElementById('regenerateReportModalBackdrop').addEventListener('click', function () { closeRegenerateReportModal_(); });
+
+  buildOilDgaGrid_();
+  buildOilPcbGrid_();
+
+  attachRippleDelegation_();
+
+  // Sesión persistente: si sessionStorage trae un token de esta misma pestaña
+  // (sobrevive a un refresh, muere al cerrar el navegador), se usa directo sin
+  // pedir credenciales de nuevo. Si el token ya no es válido, la primera
+  // llamada a callApi() lo detecta (403) y fuerza logout igual que siempre.
+  var session = loadSession_();
+  if (session && session.token) {
+    state.token = session.token;
+    state.username = session.username;
+    state.role = session.role;
+    state.allowedApps = session.allowedApps || [];
+    document.getElementById('sidebarUserName').textContent = state.username;
+    document.getElementById('sidebarRole').textContent = state.role;
+    document.getElementById('dashboardTenantLabel').textContent = state.username + ' · ' + state.role;
+    renderAdminNavAndPanel();
+    renderRestrictedModuleNav_();
+    ensureOperatorName_();
+    startApp_();
+  } else {
+    showView('login');
+  }
+});
+
+// ---------------------------------------------------------------
+// Hojas de acciones (bottom sheets): "Nueva prueba" y "Más"
+// ---------------------------------------------------------------
+
+function backdropIdFor_(sheetId) {
+  return sheetId === 'testActionSheet' ? 'testSheetBackdrop' : 'moreSheetBackdrop';
+}
+
+function openActionSheet_(sheetId) {
+  document.getElementById(sheetId).classList.add('open');
+  document.getElementById(backdropIdFor_(sheetId)).classList.add('open');
+}
+
+function closeActionSheet_(sheetId) {
+  var sheet = document.getElementById(sheetId);
+  if (sheet) sheet.classList.remove('open');
+  var backdrop = document.getElementById(backdropIdFor_(sheetId));
+  if (backdrop) backdrop.classList.remove('open');
+}
+
+function openTestActionSheet_() {
+  var hasEquipment = !!state.currentTransformer;
+  var subtitle = document.getElementById('testSheetSubtitle');
+  subtitle.textContent = hasEquipment
+    ? state.currentTransformer.serial_number + ' · elige el tipo de prueba'
+    : 'Elige un tipo de prueba — te pedirá cliente y equipo si aún no los has seleccionado';
+  openActionSheet_('testActionSheet');
+}
+
+function openMoreActionSheet_() {
+  document.getElementById('moreSheetUser').textContent = (state.username || '—') + ' · ' + (state.role || '—');
+  openActionSheet_('moreActionSheet');
+}
+
+// ---------------------------------------------------------------
+// Microinteracción: ripple táctil (delegado, cubre elementos re-renderizados)
+// ---------------------------------------------------------------
+
+function attachRippleDelegation_() {
+  var selector = '.btn, .nav-item, .tap-chip, .bottom-nav-item, .bottom-nav-fab, .action-sheet-item, .modal-list-item';
+  document.addEventListener('pointerdown', function (e) {
+    var el = e.target.closest(selector);
+    if (!el || el.disabled) return;
+    var rect = el.getBoundingClientRect();
+    var size = Math.max(rect.width, rect.height);
+    var ripple = document.createElement('span');
+    ripple.className = 'ripple';
+    ripple.style.width = ripple.style.height = size + 'px';
+    ripple.style.left = (e.clientX - rect.left - size / 2) + 'px';
+    ripple.style.top = (e.clientY - rect.top - size / 2) + 'px';
+    el.appendChild(ripple);
+    ripple.addEventListener('animationend', function () { ripple.remove(); });
+  });
+}
