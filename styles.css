@@ -601,7 +601,8 @@ table.matrix-table input:disabled { background: var(--surface-alt); color: var(-
 .pill.pill-btn { cursor: pointer; font-family: inherit; }
 
 @media (max-width: 900px) {
-  .app { grid-template-columns: 1fr; }
+  /* La fila del encabezado mide lo que su contenido; sin esto, en vistas cortas se estira. */
+  .app { grid-template-columns: 1fr; grid-template-rows: auto 1fr; }
   .sidebar { display: none; }
   .bottom-nav { display: flex; }
   main { padding-bottom: calc(64px + env(safe-area-inset-bottom)); }
