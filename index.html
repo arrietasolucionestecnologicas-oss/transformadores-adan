@@ -17,8 +17,8 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+Display:wght@700&family=Open+Sans:wght@400;600;700&display=swap">
-<link rel="stylesheet" href="styles.css?v=202612161259">
-<link rel="stylesheet" href="adam.css?v=202612161259">
+<link rel="stylesheet" href="styles.css?v=202612161520">
+<link rel="stylesheet" href="adam.css?v=202612161520">
 </head>
 <body>
 
@@ -159,8 +159,8 @@
               <input id="newSiteAddress">
             </div>
             <div class="field" style="min-width:170px;">
-              <label>NIT (opcional)</label>
-              <input class="mono" id="newSiteNit" placeholder="Con o sin dígito de verificación" oninput="updateNitPreview_(this, 'newSiteNitHint')">
+              <label>RIF (opcional)</label>
+              <input class="mono" id="newSiteNit" placeholder="Ej.: J-12345678-9" oninput="updateNitPreview_(this, 'newSiteNitHint')">
               <div class="field-note" id="newSiteNitHint"></div>
             </div>
             <div class="field" style="min-width:150px;">
@@ -179,7 +179,7 @@
           </div>
           <div style="overflow-x: auto;">
             <table>
-              <thead><tr><th>Cliente</th><th>Proyecto</th><th>Ciudad</th><th>NIT</th><th>Dirección</th><th></th></tr></thead>
+              <thead><tr><th>Cliente</th><th>Proyecto</th><th>Ciudad</th><th>RIF</th><th>Dirección</th><th></th></tr></thead>
               <tbody id="sitesRows"><tr><td colspan="6" class="empty-note">Cargando&hellip;</td></tr></tbody>
             </table>
           </div>
@@ -199,8 +199,8 @@
         <div class="field"><label>Proyecto / Subestación</label><input class="mono" id="editSiteProject" required></div>
         <div class="field"><label>Dirección (opcional)</label><input id="editSiteAddress"></div>
         <div class="field">
-          <label>NIT (opcional)</label>
-          <input class="mono" id="editSiteNit" oninput="updateNitPreview_(this, 'editSiteNitHint')">
+          <label>RIF (opcional)</label>
+          <input class="mono" id="editSiteNit" placeholder="Ej.: J-12345678-9" oninput="updateNitPreview_(this, 'editSiteNitHint')">
           <div class="field-note" id="editSiteNitHint"></div>
         </div>
         <div class="field"><label>Ciudad (opcional)</label><input id="editSiteCiudad"></div>
@@ -1190,9 +1190,9 @@
   </div>
 </div>
 
-<script src="config.js?v=202612161259"></script>
-<script src="app.js?v=202612161259"></script>
-<script src="adam.js?v=202612161259"></script>
-<script src="movil.js?v=202612161259"></script>
+<script src="config.js?v=202612161520"></script>
+<script src="app.js?v=202612161520"></script>
+<script src="adam.js?v=202612161520"></script>
+<script src="movil.js?v=202612161520"></script>
 </body>
 </html>

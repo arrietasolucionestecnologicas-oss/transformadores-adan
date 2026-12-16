@@ -553,7 +553,7 @@ function adamRenderEmpresa_() {
   function campo(k, label, nota, attrs) { return '<div class="field"><label for="emp_' + k + '">' + label + '</label><input id="emp_' + k + '" value="' + adamEsc_(c[k]) + '" ' + (attrs || '') + '>' + (nota ? '<div class="field-note">' + nota + '</div>' : '') + '</div>'; }
   body.innerHTML = '<h1 class="page-title">Datos de la empresa</h1><p class="page-sub">Aparecen en las ofertas y en los informes. Lo que dejes vacío no se imprime.</p>' +
     '<form class="of-form" id="empresaForm">' +
-    campo('nit', 'NIT') + campo('telefono', 'Teléfono', '', 'inputmode="tel"') + campo('correo', 'Correo', '', 'inputmode="email"') + campo('direccion', 'Dirección') + campo('ciudad', 'Ciudad') +
+    campo('nit', 'RIF') + campo('telefono', 'Teléfono', '', 'inputmode="tel"') + campo('correo', 'Correo', '', 'inputmode="email"') + campo('direccion', 'Dirección') + campo('ciudad', 'Ciudad') +
     '<h2 class="sec-title" style="margin:8px 0 0;">Firma</h2>' + campo('firma_nombre', 'Nombre de quien firma', 'Sale como firmante de los informes y, si la oferta lo pide, de las ofertas.') + campo('firma_cargo', 'Cargo') +
     '<h2 class="sec-title" style="margin:8px 0 0;">Valores con los que arranca una oferta</h2>' +
     '<div class="field"><label for="emp_moneda">Moneda</label><select id="emp_moneda"><option value="">Sin definir</option><option value="COP"' + (c.moneda === 'COP' ? ' selected' : '') + '>COP · peso colombiano</option><option value="USD"' + (c.moneda === 'USD' ? ' selected' : '') + '>USD · dólar</option></select></div>' +

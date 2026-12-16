@@ -724,34 +724,21 @@ function renderSites() {
   }).join('');
 }
 
-/** Algoritmo estándar DIAN de dígito de verificación (módulo 11, pesos fijos por posición) —
- *  debe replicar EXACTAMENTE calcularDigitoVerificacionNit_ en Código.gs. */
-function calcularDigitoVerificacionNit_(nitBase) {
-  var pesos = [3, 7, 13, 17, 19, 23, 29, 37, 41, 43, 47, 53, 59, 67, 71];
-  var digits = String(nitBase).split('').reverse();
-  var suma = 0;
-  for (var i = 0; i < digits.length; i++) {
-    suma += Number(digits[i]) * (pesos[i] || 0);
-  }
-  var residuo = suma % 11;
-  return (residuo === 0 || residuo === 1) ? residuo : (11 - residuo);
-}
-
+// Debe replicar EXACTAMENTE normalizeNit_ de Código.gs.
 function normalizeNit_(raw) {
-  if (!raw) return { ok: true, value: '' };
-  var cleaned = String(raw).replace(/[.\s]/g, '');
-  var match = cleaned.match(/^(\d+)(?:-(\d))?$/);
-  if (!match) return { ok: false, message: 'NIT inválido: solo números (y opcionalmente "-" con el dígito de verificación)' };
-  var base = match[1];
-  var providedDv = match[2];
-  var computedDv = calcularDigitoVerificacionNit_(base);
-  if (providedDv !== undefined && Number(providedDv) !== computedDv) {
-    return { ok: false, message: 'El DV no coincide: para ' + base + ' debería ser -' + computedDv };
-  }
-  return { ok: true, value: base + '-' + computedDv };
+  var texto = String(raw || '').toUpperCase().replace(/[.\s]/g, '');
+  if (!texto) return { ok: true, value: '' };
+  var error = { ok: false, message: 'RIF inválido: letra (J, V, E, G, P o C) y números. Ej.: J-12345678-9' };
+  var m = texto.match(/^([VEJGPC]?)-?(\d+)(?:-(\d))?$/);
+  if (!m) return error;
+  var letra = m[1], numero = m[2], verificador = m[3];
+  if (!letra) return { ok: true, value: numero + (verificador === undefined ? '' : '-' + verificador) };
+  if (verificador === undefined && numero.length === 9) { verificador = numero.slice(8); numero = numero.slice(0, 8); }
+  if (numero.length < 6 || numero.length > 8) return error;
+  return { ok: true, value: letra + '-' + numero + (verificador === undefined ? '' : '-' + verificador) };
 }
 
-/** Vista previa en vivo del dígito de verificación mientras el técnico escribe el NIT. */
+/** Vista previa en vivo de cómo quedará guardado el RIF. */
 function updateNitPreview_(inputEl, hintElId) {
   var hint = document.getElementById(hintElId);
   if (!hint) return;
