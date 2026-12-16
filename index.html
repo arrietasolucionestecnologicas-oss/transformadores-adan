@@ -17,8 +17,8 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+Display:wght@700&family=Open+Sans:wght@400;600;700&display=swap">
-<link rel="stylesheet" href="styles.css?v=202612141722">
-<link rel="stylesheet" href="adam.css?v=202612141722">
+<link rel="stylesheet" href="styles.css?v=202612161259">
+<link rel="stylesheet" href="adam.css?v=202612161259">
 </head>
 <body>
 
@@ -596,6 +596,18 @@
             </div>
 
             <div class="panel">
+              <div class="panel-head">
+                <h2>Matriz de lecturas</h2>
+                <span class="hint">Se llena al digitar</span>
+              </div>
+              <table class="ttr-grid">
+                <thead id="ttrGridHead"></thead>
+                <tbody id="ttrGridBody"></tbody>
+              </table>
+              <p class="field-note" style="margin:8px 14px 12px;">Relación medida y error de cada toma y fase. Toca una toma para digitarla o corregirla.</p>
+            </div>
+
+            <div class="panel">
               <div class="panel-head"><h2>Datos de la prueba</h2></div>
               <div class="form-field-block">
                 <div class="field">
@@ -634,8 +646,7 @@
 
             <div class="panel" id="matrixPanel">
               <div class="panel-head">
-                <h2>Matriz de derivaciones personalizada</h2>
-                <span class="tag">custom_tap_ratio_matrix</span>
+                <h2>Relaciones esperadas (diseño especial)</h2>
               </div>
               <div class="rbac-note" id="matrixLock">
                 <span>&#128274;</span>
@@ -1002,15 +1013,6 @@
                 <label>Temperatura de devanado (&deg;C) <span style="color:var(--danger);">*</span></label>
                 <input class="mono" id="insulationTemp" type="text" inputmode="decimal" pattern="[0-9]*[.,]?-?[0-9]*" oninput="updateInsulationTemp(this.value)">
               </div>
-              <div class="field" style="max-width:220px;">
-                <label>Tensión de prueba del megóhmetro (V)</label>
-                <select id="insulationTensionPrueba" onchange="updateInsulationTensionPrueba_(this.value)">
-                  <option value="500">500 V</option>
-                  <option value="1000" selected>1000 V</option>
-                  <option value="2500">2500 V</option>
-                  <option value="5000">5000 V</option>
-                </select>
-              </div>
               <div class="field" style="max-width:150px;">
                 <label>Temp. ambiente (&deg;C)</label>
                 <input class="mono" id="insulationTempAmbiente" type="text" inputmode="decimal" pattern="[0-9]*[.,]?-?[0-9]*">
@@ -1022,14 +1024,15 @@
             </div>
             <div class="form-field-block">
               <div class="field">
-                <label>Método</label>
+                <label>Duración de la prueba</label>
                 <select id="insulationMetodo" onchange="updateInsulationMetodo_(this.value)">
-                  <option value="completo" selected>Completo (DAR/IP)</option>
-                  <option value="simple">Simple (lectura al minuto)</option>
+                  <option value="completo" selected>10 minutos (11 lecturas, DAR e IP)</option>
+                  <option value="un_minuto">1 minuto (30 s y 1 min, DAR)</option>
                 </select>
-                <div class="field-note">"Simple" es para cuando en campo solo se tomó una lectura de resistencia (ej. al minuto), sin las lecturas adicionales de tiempo que arman el DAR/IP — no exige esos datos.</div>
+                <div class="field-note">En la de 10 minutos se anota 30 s y luego cada minuto. Las lecturas de 30 s, 1 min y 10 min son obligatorias.</div>
               </div>
             </div>
+            <p class="field-note" style="margin:0 14px 10px;">En cada combinación escoge la tensión de prueba, y en cada lectura la unidad que muestra el megóhmetro (MΩ, GΩ o TΩ).</p>
             <div class="phase-entry-grid" id="insulationCombinationEntries"></div>
             <div class="form-field-block">
               <div class="field">
@@ -1187,9 +1190,9 @@
   </div>
 </div>
 
-<script src="config.js?v=202612141722"></script>
-<script src="app.js?v=202612141722"></script>
-<script src="adam.js?v=202612141722"></script>
-<script src="movil.js?v=202612141722"></script>
+<script src="config.js?v=202612161259"></script>
+<script src="app.js?v=202612161259"></script>
+<script src="adam.js?v=202612161259"></script>
+<script src="movil.js?v=202612161259"></script>
 </body>
 </html>

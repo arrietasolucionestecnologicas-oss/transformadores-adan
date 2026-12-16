@@ -2520,10 +2520,10 @@ function handleEditTestDraft_(testId) {
   } else if (test.test_type === 'AISLAMIENTO') {
     state.insulation = {
       windingTemperatureC: raw.windingTemperatureC != null ? raw.windingTemperatureC : 20,
-      combinations: ensureInsulationCombinationsShape_(JSON.parse(JSON.stringify(raw.measurements || defaultInsulationCombinations_())))
+      combinations: ensureInsulationCombinationsShape_(JSON.parse(JSON.stringify(raw.measurements || defaultInsulationCombinations_())), raw.tension_prueba_v)
     };
-    if (raw.metodo) state.insulation.metodo = raw.metodo;
-    if (raw.tension_prueba_v) state.insulation.tension_prueba_v = raw.tension_prueba_v;
+    state.insulation.metodo = raw.metodo || 'completo';
+    insulationDesdeSimple_(state.insulation);
     showView('insulation-form');
     document.getElementById('insulationInstrument').value = test.instrument_used || '';
   } else if (test.test_type === 'ACEITE_DIELECTRICO') {
@@ -2697,18 +2697,21 @@ function renderWindingTestDetail_(test) {
 function renderInsulationTestDetail_(test) {
   var raw = test.raw_readings || {};
   var calc = test.calculated_results || {};
-  var rows = Object.keys(calc.measurements || {}).map(function (key) {
-    var m = calc.measurements[key];
-    var r = (raw.measurements && raw.measurements[key]) || {};
-    return '<tr><td>' + escapeHtml_(key) + '</td>' +
-      '<td class="mono">' + numOrDash_(r.r30sMegaohm) + '</td>' +
-      '<td class="mono">' + numOrDash_(r.r60sMegaohm) + '</td>' +
-      '<td class="mono">' + numOrDash_(r.r10minMegaohm) + '</td>' +
-      '<td class="mono">' + m.dar.toFixed(2) + ' (' + m.darRating + ')</td>' +
-      '<td class="mono">' + m.ip.toFixed(2) + ' (' + m.ipRating + ')</td></tr>';
-  }).join('');
+  var combos = Object.keys(calc.measurements || {});
+  var medidas = raw.measurements || {};
+  function fila(titulo, valor) { return '<tr><td>' + titulo + '</td>' + combos.map(function (k) { return '<td class="mono">' + escapeHtml_(valor(k, medidas[k] || {}, calc.measurements[k])) + '</td>'; }).join('') + '</tr>'; }
+  var rows = fila('Tensión', function (k, r) { var v = r.tension_prueba_v || raw.tension_prueba_v; return v ? insulationVoltios_(v) : '—'; });
+  if (calc.metodo === 'simple') {
+    rows += fila('Resistencia', function (k, r, m) { return String(m.resistenciaValor).replace('.', ',') + ' ' + m.resistenciaUnidad; });
+  } else {
+    rows += insulationLecturas_(calc.metodo).map(function (l) {
+      return fila(l[1], function (k, r) { return insulationLectura_(r[l[0]], r[insulationUnidadKey_(l[0])]); });
+    }).join('');
+    rows += fila('DAR', function (k, r, m) { return m.dar.toFixed(2) + ' (' + m.darRating + ')'; });
+    if (calc.metodo !== 'un_minuto') rows += fila('IP', function (k, r, m) { return m.ip.toFixed(2) + ' (' + m.ipRating + ')'; });
+  }
   return '<div class="field-note">Temperatura de devanado: ' + (raw.windingTemperatureC != null ? raw.windingTemperatureC + '°C' : '—') + '</div>' +
-    '<div style="overflow-x:auto;"><table><thead><tr><th>Combinación</th><th>R30s (M&Omega;)</th><th>R60s (M&Omega;)</th><th>R10min (M&Omega;)</th><th>DAR</th><th>IP</th></tr></thead><tbody>' + rows + '</tbody></table></div>' +
+    '<div style="overflow-x:auto;"><table><thead><tr><th></th>' + combos.map(function (k) { return '<th>' + escapeHtml_(k) + '</th>'; }).join('') + '</tr></thead><tbody>' + rows + '</tbody></table></div>' +
     '<div class="' + verdictBannerClass_(calc.overallVerdict) + '">Veredicto: ' + escapeHtml_(calc.overallVerdict) + '</div>';
 }
 
@@ -3060,6 +3063,8 @@ function canEditMatrix_() {
 function renderMatrixRows() {
   var tbody = document.getElementById('matrixRows');
   if (!tbody) return;
+  // Las relaciones esperadas a mano solo se usan en diseños especiales; en los demás salen de la placa y el panel sobraría.
+  var panel = document.getElementById('matrixPanel'); if (panel) panel.hidden = !usesCustomMatrix();
   var disabled = !canEditMatrix_();
   tbody.innerHTML = state.matrix.taps.map(function (t) {
     var v = tapVoltageFor(t.tapPosition);
@@ -3261,8 +3266,44 @@ function buildMatrixRequestBody() {
   };
 }
 
+/** Matriz de lo registrado: una fila por toma y una columna por fase. Se redibuja con cada tecla (no tiene campos). */
+function renderTtrGrid_() {
+  var head = document.getElementById('ttrGridHead'), body = document.getElementById('ttrGridBody');
+  if (!head || !body) return;
+  var keys = getPhaseKeys();
+  head.innerHTML = '<tr><th>Toma</th>' + keys.map(function (k) { return '<th>Fase ' + phaseDisplayLabel_(k) + '</th>'; }).join('') + '</tr>';
+  body.innerHTML = tapPositions().map(function (p) {
+    var rows = computeTtrPreview(p).rows, readings = state.ttr.readings[p] || {};
+    var esperada = rows[0].theoretical;
+    var comun = esperada != null && rows.every(function (r) { return r.theoretical === esperada; });
+    var voltaje = tapVoltageFor(p);
+    var celdas = rows.map(function (r) {
+      var lectura = readings[r.key];
+      var texto = lectura ? ttrFieldText_(lectura, 'measuredRatio').trim() : '';
+      if (texto === '') return '<td><span class="val vacio">&mdash;</span></td>';
+      if (r.measured == null) return '<td><span class="val">' + escapeHtml_(texto) + '</span><span class="sub bad">revisar</span></td>';
+      var estado = 'sin esperada', cls = '';
+      if (r.errorPercent != null) {
+        estado = (r.errorPercent >= 0 ? '+' : '') + r.errorPercent.toFixed(2).replace('.', ',') + ' %';
+        cls = r.theoState === 'unreliable' ? 'warn' : (r.status === 'APROBADO' ? 'ok' : 'bad');
+      }
+      return '<td><span class="val">' + escapeHtml_(texto) + '</span><span class="sub ' + cls + '">' + estado + '</span></td>';
+    }).join('');
+    var actual = p === state.ttr.currentTap;
+    return '<tr' + (actual ? ' class="current"' : '') + ' onclick="pickTtrGridTap_(' + p + ')">' +
+      '<td><button type="button" class="ttr-grid-tap" aria-pressed="' + actual + '">Toma ' + p + '</button>' +
+      (voltaje ? '<span class="sub">' + fmtVoltage_(voltaje) + '</span>' : '') +
+      (comun ? '<span class="sub">esp. ' + esperada.toFixed(3).replace('.', ',') + '</span>' : '') + '</td>' + celdas + '</tr>';
+  }).join('');
+}
+function pickTtrGridTap_(p) {
+  selectTap(p);
+  var chips = document.getElementById('tapChipRow'); if (chips) chips.scrollIntoView({ block: 'center' });
+}
+
 function refreshTtr(sinCambios) {
   renderTtrPreview();
+  renderTtrGrid_();
   renderTapChips();
   if (sinCambios === true) return;                          // solo se cambió de toma o se abrió el formulario: no hay nada nuevo que guardar
   state.ttr.sync = 'local';
@@ -4145,12 +4186,58 @@ var INSULATION_COMBINATIONS = ['AT-BT', 'AT-Tierra', 'BT-Tierra'];
  *  campos (Completo: r30s/r60s/r10min; Simple: resistenciaValor/Unidad) —
  *  así cambiar de método no pierde lo ya digitado del otro. Cuál juego se
  *  ENVÍA depende de `state.insulation.metodo` (ver buildInsulationRequestBody). */
-var INSULATION_UNIDADES = ['GΩ', 'MΩ', 'KΩ'];
+var INSULATION_UNIDADES = ['MΩ', 'GΩ', 'TΩ'];
+/** Las lecturas del método completo se guardan en MΩ (DAR/IP, curva e históricos no cambian); la unidad escogida se guarda aparte. */
+var INSULATION_FACTOR_MEGAOHM_ = { 'KΩ': 0.001, 'MΩ': 1, 'GΩ': 1000, 'TΩ': 1000000 };
+/** Lecturas en el tiempo: la prueba de 1 minuto usa las dos primeras; la de 10 minutos, las once. */
+var INSULATION_LECTURAS_ = [['r30sMegaohm', '30 s'], ['r60sMegaohm', '1 min']].concat([2, 3, 4, 5, 6, 7, 8, 9, 10].map(function (n) { return ['r' + n + 'minMegaohm', n + ' min']; }));
+var INSULATION_CAMPOS_ = INSULATION_LECTURAS_.map(function (l) { return l[0]; });
+function insulationLecturas_(metodo) { return metodo === 'un_minuto' ? INSULATION_LECTURAS_.slice(0, 2) : INSULATION_LECTURAS_; }
+/** El antiguo método «simple» (una sola lectura al minuto) se abre como prueba de 1 minuto, con esa lectura puesta en «1 min». */
+function insulationDesdeSimple_(insulation) {
+  if (insulation.metodo !== 'simple') return insulation;
+  Object.keys(insulation.combinations).forEach(function (k) {
+    var r = insulation.combinations[k];
+    if (r.resistenciaValor > 0 && !(r.r60sMegaohm > 0)) {
+      r.r60sUnidad = r.resistenciaUnidad || 'MΩ';
+      r.r60sMegaohm = Number((r.resistenciaValor * (INSULATION_FACTOR_MEGAOHM_[r.r60sUnidad] || 1)).toPrecision(12));
+      if (r.textos) delete r.textos.r60sMegaohm;
+    }
+  });
+  insulation.metodo = 'un_minuto';
+  return insulation;
+}
+/** La tensión del megóhmetro se escoge por combinación: alta suele ir con 10, 5 o 2,5 kV y baja contra tierra con 500 o 250 V. */
+var INSULATION_TENSIONES = [10000, 5000, 2500, 1000, 500, 250];
+var INSULATION_TENSION_INICIAL_ = { 'AT-BT': 5000, 'AT-Tierra': 5000, 'BT-Tierra': 500 };
+function insulationVoltios_(v) { return v >= 1000 ? String(v / 1000).replace('.', ',') + ' kV' : v + ' V'; }
+function insulationUnidadKey_(campo) { return campo.replace('Megaohm', 'Unidad'); }
+/** Lo que se ve en el campo: lo digitado; si no hay (borrador del servidor), el valor en su unidad. Vacío = pendiente. */
+function insulationTexto_(r, campo) {
+  if (r.textos && r.textos[campo] !== undefined) return r.textos[campo];
+  var v = r[campo];
+  if (!(v > 0)) return '';
+  v = v / (INSULATION_FACTOR_MEGAOHM_[r[insulationUnidadKey_(campo)]] || 1);
+  return String(Number(v.toPrecision(12))).replace('.', ',');
+}
+/** Valor guardado (siempre en MΩ) a partir de lo digitado en su unidad. */
+function insulationValor_(texto, unidad) {
+  var v = parseDecimal_(texto);
+  return isNaN(v) ? 0 : Number((v * (INSULATION_FACTOR_MEGAOHM_[unidad] || 1)).toPrecision(12));
+}
+/** «1,5 GΩ» a partir de un valor en MΩ y la unidad con que se digitó. */
+function insulationLectura_(megaohm, unidad) {
+  if (!(megaohm > 0)) return '—';
+  var u = INSULATION_FACTOR_MEGAOHM_[unidad] ? unidad : 'MΩ';
+  return String(Number((megaohm / INSULATION_FACTOR_MEGAOHM_[u]).toPrecision(12))).replace('.', ',') + ' ' + u;
+}
 
 function defaultInsulationCombinations_() {
   var p = {};
   INSULATION_COMBINATIONS.forEach(function (k) {
-    p[k] = { r30sMegaohm: 0, r60sMegaohm: 0, r10minMegaohm: 0, resistenciaValor: 0, resistenciaUnidad: 'MΩ', repetida: false, nota: '', valorAnterior: null };
+    var r = { textos: {}, tension_prueba_v: INSULATION_TENSION_INICIAL_[k], repetida: false, nota: '', valorAnterior: null };
+    INSULATION_CAMPOS_.forEach(function (c) { r[c] = 0; r[insulationUnidadKey_(c)] = 'MΩ'; });
+    p[k] = r;
   });
   return p;
 }
@@ -4169,15 +4256,23 @@ function defaultInsulationCombinations_() {
  *  traía. Compartida entre `resetInsulationStateFromTransformer`
  *  (borrador local) y `handleEditTestDraft_` (borrador del servidor) —
  *  el mismo bug se reprodujo por las 2 vías. */
-function ensureInsulationCombinationsShape_(combinations) {
+function ensureInsulationCombinationsShape_(combinations, tensionGeneral) {
   INSULATION_COMBINATIONS.forEach(function (k) {
     if (!combinations[k]) {
       combinations[k] = defaultInsulationCombinations_()[k];
+      if (tensionGeneral) combinations[k].tension_prueba_v = tensionGeneral;
       return;
     }
     var r = combinations[k];
-    if (typeof r.resistenciaValor !== 'number') r.resistenciaValor = 0;
+    INSULATION_CAMPOS_.forEach(function (c) {
+      if (typeof r[c] !== 'number') r[c] = 0;
+      var u = insulationUnidadKey_(c); if (!r[u]) r[u] = 'MΩ';
+    });
+    if (typeof r.resistenciaValor !== 'number') r.resistenciaValor = 0;   // solo en datos del antiguo método simple
     if (!r.resistenciaUnidad) r.resistenciaUnidad = 'MΩ';
+    if (!r.textos) r.textos = {};
+    // Datos anteriores tenían una sola tensión para toda la prueba.
+    if (!r.tension_prueba_v) r.tension_prueba_v = tensionGeneral || INSULATION_TENSION_INICIAL_[k];
   });
   return combinations;
 }
@@ -4187,8 +4282,8 @@ function resetInsulationStateFromTransformer() {
   state.insulation = draft || { windingTemperatureC: 20, combinations: defaultInsulationCombinations_() };
   if (!state.insulation.combinations) state.insulation.combinations = defaultInsulationCombinations_();
   if (!state.insulation.metodo) state.insulation.metodo = 'completo';
-  if (!state.insulation.tension_prueba_v) state.insulation.tension_prueba_v = 1000;
-  ensureInsulationCombinationsShape_(state.insulation.combinations);
+  ensureInsulationCombinationsShape_(state.insulation.combinations, state.insulation.tension_prueba_v);
+  insulationDesdeSimple_(state.insulation);
   var evidenceInput = document.getElementById('insulationEvidence');
   if (evidenceInput) evidenceInput.value = '';
 }
@@ -4201,7 +4296,6 @@ function renderInsulationFormContext() {
   document.getElementById('insulationTenantChip').textContent = state.username + ' · ' + state.role;
   document.getElementById('submitInsulationBtn').textContent = editing ? 'Guardar cambios en el borrador' : 'Enviar prueba';
   document.getElementById('insulationMetodo').value = state.insulation.metodo;
-  document.getElementById('insulationTensionPrueba').value = String(state.insulation.tension_prueba_v);
 }
 
 function updateInsulationMetodo_(value) {
@@ -4209,63 +4303,64 @@ function updateInsulationMetodo_(value) {
   refreshInsulation();
 }
 
-function updateInsulationTensionPrueba_(value) {
-  state.insulation.tension_prueba_v = parseInt(value, 10);
-  refreshInsulation();
+function updateInsulationTension_(key, value) {
+  state.insulation.combinations[key].tension_prueba_v = parseInt(value, 10);
+  refreshInsulationLight_();
 }
 
 function renderInsulationCombinationEntries() {
   var wrap = document.getElementById('insulationCombinationEntries');
   if (!wrap) return;
   document.getElementById('insulationTemp').value = state.insulation.windingTemperatureC;
-  var esSimple = state.insulation.metodo === 'simple';
+  var lecturas = insulationLecturas_(state.insulation.metodo);
   wrap.innerHTML = Object.keys(state.insulation.combinations).map(function (k) {
     var r = state.insulation.combinations[k];
-    if (esSimple) {
-      var unitOptions = INSULATION_UNIDADES.map(function (u) {
-        return '<option value="' + u + '"' + (r.resistenciaUnidad === u ? ' selected' : '') + '>' + u + '</option>';
-      }).join('');
-      return '<div class="phase-entry">' +
-        '<div class="ph-name">' + k + '</div>' +
-        '<div class="field"><label>Resistencia</label><input class="mono" type="text" inputmode="decimal" pattern="[0-9]*[.,]?[0-9]*" value="' + r.resistenciaValor + '" oninput="updateInsulationSimpleValue_(\'' + k + '\', this.value)"></div>' +
-        '<div class="field"><label>Unidad</label><select onchange="updateInsulationSimpleUnidad_(\'' + k + '\', this.value)">' + unitOptions + '</select></div>' +
-        renderRepeatToggle_('toggleInsulationRepeat_', 'updateInsulationNote_', k, r) +
-        '</div>';
+    function fila(c, label) {
+      var unidad = r[insulationUnidadKey_(c)];
+      var unidades = INSULATION_UNIDADES.indexOf(unidad) === -1 ? INSULATION_UNIDADES.concat(unidad) : INSULATION_UNIDADES;
+      return '<div class="field ais-fila"><span>' + label + '</span>' +
+        '<input class="mono" type="text" inputmode="decimal" autocomplete="off" placeholder="Pendiente" aria-label="R ' + label + ' ' + k + '" value="' + escapeHtml_(insulationTexto_(r, c)) + '" oninput="updateInsulationReading_(\'' + k + '\',\'' + c + '\',this.value)">' +
+        '<select aria-label="Unidad de R ' + label + ' ' + k + '" onchange="updateInsulationUnit_(\'' + k + '\',\'' + c + '\',this.value)">' +
+        unidades.map(function (u) { return '<option value="' + u + '"' + (unidad === u ? ' selected' : '') + '>' + u + '</option>'; }).join('') +
+        '</select></div>';
     }
     return '<div class="phase-entry">' +
       '<div class="ph-name">' + k + '</div>' +
-      '<div class="field"><label>R 30 s (M&Omega;)</label><input class="mono" type="text" inputmode="decimal" pattern="[0-9]*[.,]?[0-9]*" value="' + r.r30sMegaohm + '" oninput="updateInsulationCombination_(\'' + k + '\', \'r30sMegaohm\', this.value)"></div>' +
-      '<div class="field"><label>R 60 s / 1 min (M&Omega;)</label><input class="mono" type="text" inputmode="decimal" pattern="[0-9]*[.,]?[0-9]*" value="' + r.r60sMegaohm + '" oninput="updateInsulationCombination_(\'' + k + '\', \'r60sMegaohm\', this.value)"></div>' +
-      '<div class="field"><label>R 10 min (M&Omega;)</label><input class="mono" type="text" inputmode="decimal" pattern="[0-9]*[.,]?[0-9]*" value="' + r.r10minMegaohm + '" oninput="updateInsulationCombination_(\'' + k + '\', \'r10minMegaohm\', this.value)"></div>' +
+      '<div class="field"><label>Tensión de prueba</label><select aria-label="Tensión de prueba ' + k + '" onchange="updateInsulationTension_(\'' + k + '\',this.value)">' +
+      (INSULATION_TENSIONES.indexOf(r.tension_prueba_v) === -1 ? INSULATION_TENSIONES.concat(r.tension_prueba_v) : INSULATION_TENSIONES).map(function (v) {
+        return '<option value="' + v + '"' + (r.tension_prueba_v === v ? ' selected' : '') + '>' + insulationVoltios_(v) + '</option>';
+      }).join('') + '</select></div>' +
+      lecturas.map(function (l) { return fila(l[0], l[1]); }).join('') +
       renderRepeatToggle_('toggleInsulationRepeat_', 'updateInsulationNote_', k, r) +
       '</div>';
   }).join('');
 }
 
-function updateInsulationCombination_(key, field, value) {
-  var v = parseDecimal_(value); if (isNaN(v)) v = 0;
-  state.insulation.combinations[key][field] = v;
+function updateInsulationReading_(key, campo, texto) {
+  var r = state.insulation.combinations[key];
+  r.textos[campo] = texto;
+  r[campo] = insulationValor_(texto, r[insulationUnidadKey_(campo)]);
   refreshInsulationLight_();
 }
 
-function updateInsulationSimpleValue_(key, value) {
-  var v = parseDecimal_(value); if (isNaN(v)) v = 0;
-  state.insulation.combinations[key].resistenciaValor = v;
-  refreshInsulationLight_();
-}
-
-function updateInsulationSimpleUnidad_(key, value) {
-  state.insulation.combinations[key].resistenciaUnidad = value;
-  refreshInsulationLight_();
+function updateInsulationUnit_(key, campo, unidad) {
+  var r = state.insulation.combinations[key];
+  var texto = insulationTexto_(r, campo);            // se lee con la unidad anterior: el número en pantalla no cambia
+  r[insulationUnidadKey_(campo)] = unidad;
+  if (texto !== '') { r.textos[campo] = texto; r[campo] = insulationValor_(texto, unidad); }
+  // Las lecturas sin digitar toman la misma unidad, para no escogerla una por una.
+  Object.keys(state.insulation.combinations).forEach(function (k) {
+    var o = state.insulation.combinations[k];
+    INSULATION_CAMPOS_.forEach(function (c) { if (insulationTexto_(o, c) === '') o[insulationUnidadKey_(c)] = unidad; });
+  });
+  refreshInsulation();
 }
 
 function toggleInsulationRepeat_(key, checked) {
   var r = state.insulation.combinations[key];
   if (checked) {
-    r.valorAnterior = {
-      r30sMegaohm: r.r30sMegaohm, r60sMegaohm: r.r60sMegaohm, r10minMegaohm: r.r10minMegaohm,
-      resistenciaValor: r.resistenciaValor, resistenciaUnidad: r.resistenciaUnidad
-    };
+    r.valorAnterior = {};
+    INSULATION_CAMPOS_.forEach(function (c) { r.valorAnterior[c] = r[c]; r.valorAnterior[insulationUnidadKey_(c)] = r[insulationUnidadKey_(c)]; });
     r.repetida = true;
   } else {
     r.repetida = false;
@@ -4288,26 +4383,23 @@ function updateInsulationTemp(value) {
 }
 
 function computeInsulationPreview() {
-  var keys = Object.keys(state.insulation.combinations);
-  if (state.insulation.metodo === 'simple') {
-    var simpleRows = keys.map(function (k) {
-      var r = state.insulation.combinations[k];
-      return { key: k, resistenciaValor: r.resistenciaValor, resistenciaUnidad: r.resistenciaUnidad };
-    });
-    return { rows: simpleRows, verdict: 'REGISTRADO' };
-  }
-  var hasMalo = false, hasCuestionable = false;
-  var rows = keys.map(function (k) {
+  var corto = state.insulation.metodo === 'un_minuto';
+  var hasMalo = false, hasCuestionable = false, hasPending = false;
+  var rows = Object.keys(state.insulation.combinations).map(function (k) {
     var r = state.insulation.combinations[k];
-    var dar = r.r30sMegaohm > 0 ? (r.r60sMegaohm / r.r30sMegaohm) : 0;
-    var ip = r.r60sMegaohm > 0 ? (r.r10minMegaohm / r.r60sMegaohm) : 0;
-    var dRating = darRating_(dar);
-    var iRating = ipRating_(ip);
-    if (dRating === 'MALO' || iRating === 'MALO') hasMalo = true;
-    if (dRating === 'CUESTIONABLE' || iRating === 'CUESTIONABLE') hasCuestionable = true;
-    return { key: k, dar: dar, darRating: dRating, ip: ip, ipRating: iRating };
+    if (!(r.r30sMegaohm > 0 && r.r60sMegaohm > 0 && (corto || r.r10minMegaohm > 0))) { hasPending = true; return { key: k, pending: true }; }
+    var fila = { key: k, dar: r.r60sMegaohm / r.r30sMegaohm };
+    fila.darRating = darRating_(fila.dar);
+    if (!corto) {
+      fila.ip = r.r10minMegaohm / r.r60sMegaohm;
+      fila.ipRating = ipRating_(fila.ip);
+      fila.faltan = INSULATION_CAMPOS_.filter(function (c) { return !(r[c] > 0); }).length;   // minutos 2 a 9 sin anotar
+    }
+    if (fila.darRating === 'MALO' || fila.ipRating === 'MALO') hasMalo = true;
+    if (fila.darRating === 'CUESTIONABLE' || fila.ipRating === 'CUESTIONABLE') hasCuestionable = true;
+    return fila;
   });
-  var verdict = hasMalo ? 'RECHAZADO' : (hasCuestionable ? 'OBSERVADO' : 'APROBADO');
+  var verdict = hasPending ? 'PENDIENTE' : hasMalo ? 'RECHAZADO' : (hasCuestionable ? 'OBSERVADO' : 'APROBADO');
   return { rows: rows, verdict: verdict };
 }
 
@@ -4319,40 +4411,32 @@ function ratingClass_(rating) {
 
 function renderInsulationPreview() {
   var result = computeInsulationPreview();
-  var esSimple = state.insulation.metodo === 'simple';
+  function linea(k, texto, clase, estado) {
+    return '<div class="preview-row"><span class="phase-name">' + k + '</span><span class="num">' + texto + '</span><span class="err ' + clase + '">' + estado + '</span></div>';
+  }
+  var faltan = 0;
   document.getElementById('insulationPreviewRows').innerHTML = result.rows.map(function (r) {
-    if (esSimple) {
-      return '<div class="preview-row"><span class="phase-name">' + phaseDisplayLabel_(r.key) + '</span>' +
-        '<span class="num">' + r.resistenciaValor + ' ' + r.resistenciaUnidad + '</span></div>';
-    }
-    return '<div class="preview-row"><span class="phase-name">' + phaseDisplayLabel_(r.key) + '</span>' +
-      '<span class="num">DAR = ' + r.dar.toFixed(2) + '</span>' +
-      '<span class="err ' + ratingClass_(r.darRating) + '">' + r.darRating + '</span></div>' +
-      '<div class="preview-row"><span class="phase-name">' + r.key + '</span>' +
-      '<span class="num">IP = ' + r.ip.toFixed(2) + '</span>' +
-      '<span class="err ' + ratingClass_(r.ipRating) + '">' + r.ipRating + '</span></div>';
+    if (r.pending) return linea(r.key, 'faltan lecturas', 'pending', 'Pendiente');
+    faltan += r.faltan || 0;
+    return linea(r.key, 'DAR = ' + r.dar.toFixed(2), ratingClass_(r.darRating), r.darRating) +
+      (r.ip === undefined ? '' : linea(r.key, 'IP = ' + r.ip.toFixed(2), ratingClass_(r.ipRating), r.ipRating));
   }).join('');
   var banner = document.getElementById('insulationVerdictBanner');
-  if (esSimple) {
-    banner.className = 'verdict-banner';
-    banner.innerHTML = 'Lecturas registradas (método simple, sin DAR/IP)';
-  } else {
-    banner.className = 'verdict-banner ' + (result.verdict === 'APROBADO' ? 'success' : result.verdict === 'OBSERVADO' ? 'warning' : 'danger');
-    banner.innerHTML = 'Veredicto: ' + result.verdict;
-  }
+  banner.className = 'verdict-banner ' + (result.verdict === 'APROBADO' ? 'success' : result.verdict === 'RECHAZADO' ? 'danger' : 'warning');
+  banner.innerHTML = result.verdict === 'PENDIENTE' ? 'Pendiente: faltan lecturas'
+    : 'Veredicto: ' + result.verdict + (faltan ? '<span class="tol">' + (faltan === 1 ? 'falta 1 lectura por minuto' : 'faltan ' + faltan + ' lecturas por minuto') + '</span>' : '');
 }
 
 function buildInsulationRequestBody() {
-  var esSimple = state.insulation.metodo === 'simple';
+  var lecturas = insulationLecturas_(state.insulation.metodo);
   var measurements = {};
   Object.keys(state.insulation.combinations).forEach(function (k) {
     var r = state.insulation.combinations[k];
-    var nota = r.repetida ? (r.nota || '') : null;
-    var valorAnterior = r.repetida ? r.valorAnterior : null;
-    measurements[k] = esSimple
-      ? { resistenciaValor: r.resistenciaValor, resistenciaUnidad: r.resistenciaUnidad, nota: nota, valorAnterior: valorAnterior }
-      : { r30sMegaohm: r.r30sMegaohm, r60sMegaohm: r.r60sMegaohm, r10minMegaohm: r.r10minMegaohm, nota: nota, valorAnterior: valorAnterior };
+    var m = { tension_prueba_v: r.tension_prueba_v, nota: r.repetida ? (r.nota || '') : null, valorAnterior: r.repetida ? r.valorAnterior : null };
+    lecturas.forEach(function (l) { m[l[0]] = r[l[0]]; m[insulationUnidadKey_(l[0])] = r[insulationUnidadKey_(l[0])]; });
+    measurements[k] = m;
   });
+  var tensiones = Object.keys(measurements).map(function (k) { return measurements[k].tension_prueba_v; });
   return {
     transformer_id: state.currentTransformerId,
     instrument_used: document.getElementById('insulationInstrument').value,
@@ -4361,7 +4445,7 @@ function buildInsulationRequestBody() {
     humedad_relativa: document.getElementById('insulationHumedad').value,
     readings: {
       metodo: state.insulation.metodo,
-      tension_prueba_v: state.insulation.tension_prueba_v,
+      tension_prueba_v: tensiones.every(function (v) { return v === tensiones[0]; }) ? tensiones[0] : null,   // solo si todas usan la misma
       windingTemperatureC: state.insulation.windingTemperatureC,
       measurements: measurements
     }

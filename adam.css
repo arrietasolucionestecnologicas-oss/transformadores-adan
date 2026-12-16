@@ -295,3 +295,22 @@ a.btn { text-decoration: none; }
   display: block; margin: 8px auto 0; min-height: var(--tap-min); border: none; background: none; cursor: pointer;
   color: var(--brand); font-family: inherit; font-size: 13.5px; font-weight: 700; text-decoration: underline;
 }
+
+/* TTR: matriz de lo registrado */
+.ttr-grid { width: 100%; border-collapse: collapse; table-layout: fixed; }
+.ttr-grid th { font-size: 12.5px; color: var(--text-muted); padding: 8px 4px; border-bottom: 1px solid var(--border); text-align: center; }
+.ttr-grid td { padding: 8px 4px; border-bottom: 1px solid var(--border); text-align: center; vertical-align: top; overflow-wrap: anywhere; cursor: pointer; }
+.ttr-grid tr.current td { background: var(--accent-soft); }
+.ttr-grid-tap { background: none; border: 0; padding: 0; font: inherit; font-weight: 700; color: inherit; cursor: pointer; }
+.ttr-grid .val { display: block; font-weight: 700; font-size: 16px; font-variant-numeric: tabular-nums; }
+.ttr-grid .val.vacio { font-weight: 400; color: var(--text-muted); }
+.ttr-grid .sub { display: block; font-size: 12px; color: var(--text-muted); font-variant-numeric: tabular-nums; }
+.ttr-grid .sub.ok { color: var(--success-text); font-weight: 600; }
+.ttr-grid .sub.bad { color: var(--danger); font-weight: 700; }
+.ttr-grid .sub.warn { color: var(--warning-text); font-weight: 600; }
+
+/* Aislamiento: una fila por lectura (tiempo · valor · unidad) */
+.field.ais-fila { display: grid; grid-template-columns: 48px minmax(0, 1fr) 78px; gap: 6px; align-items: center; margin-bottom: 6px; }
+.field.ais-fila span { font-size: 12.5px; font-weight: 700; color: var(--text-muted); }
+.field.ais-fila input, .field.ais-fila select { width: 100%; min-width: 0; }
+#insulationCombinationEntries { grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); }
