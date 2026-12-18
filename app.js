@@ -389,7 +389,7 @@ function showView(name) {
     removeRestrictedModuleNav_();
   }
 
-  ['sites', 'dashboard', 'detail', 'ttr-form', 'winding-form', 'oil-form', 'insulation-form', 'calibrations', 'documents', 'commercial', 'general-dashboard', 'admin'].forEach(function (v) {
+  ['sites', 'dashboard', 'detail', 'ttr-form', 'winding-form', 'oil-form', 'insulation-form', 'drying-form', 'calibrations', 'documents', 'commercial', 'general-dashboard', 'admin'].forEach(function (v) {
     var el = document.getElementById('view-' + v);
     if (el) el.hidden = (name !== v);
   });
@@ -405,6 +405,7 @@ function showView(name) {
   if (name === 'winding-form') { renderWindingFormContext(); refreshWinding(); loadInstrumentCatalogForTestForms_(); }
   if (name === 'oil-form') { renderOilFormContext(); refreshOil(); }
   if (name === 'insulation-form') { renderInsulationFormContext(); refreshInsulation(); loadInstrumentCatalogForTestForms_(); }
+  if (name === 'drying-form') { renderDryingForm_(); loadInstrumentCatalogForTestForms_(); }
   if (name === 'documents') { renderDocumentsView_(); }
   if (name === 'calibrations') { renderCalibrationsView_(); }
   if (name === 'admin') { loadAdminUsersAndRender_(); }
@@ -414,7 +415,7 @@ function viewNeedsSite_(name) {
   return name === 'dashboard';
 }
 function viewNeedsTransformer_(name) {
-  return name === 'ttr-form' || name === 'winding-form' || name === 'oil-form' || name === 'insulation-form';
+  return name === 'ttr-form' || name === 'winding-form' || name === 'oil-form' || name === 'insulation-form' || name === 'drying-form';
 }
 
 // ---------------------------------------------------------------
@@ -2514,6 +2515,8 @@ function handleEditTestDraft_(testId) {
     insulationDesdeSimple_(state.insulation);
     showView('insulation-form');
     document.getElementById('insulationInstrument').value = test.instrument_used || '';
+  } else if (test.test_type === 'SECADO') {
+    dryingOpenDraft_(test);
   } else if (test.test_type === 'ACEITE_DIELECTRICO') {
     state.oil = {
       sampleBy: raw.sample_taken_by || '',
@@ -2587,7 +2590,7 @@ function cancelEditDraft_() {
 
 var TEST_TYPE_LABELS_FRONT_ = {
   TTR: 'TTR', RESISTENCIA_DEVANADOS: 'Resistencia de Devanados',
-  AISLAMIENTO: 'Resistencia de Aislamiento', ACEITE_DIELECTRICO: 'Aceite Dieléctrico'
+  AISLAMIENTO: 'Resistencia de Aislamiento', ACEITE_DIELECTRICO: 'Aceite Dieléctrico', SECADO: 'Curva de secado'
 };
 
 function openTestDetail_(testId) {
@@ -2628,6 +2631,7 @@ function renderTestDetailBody_(test) {
   else if (test.test_type === 'RESISTENCIA_DEVANADOS') body = renderWindingTestDetail_(test);
   else if (test.test_type === 'AISLAMIENTO') body = renderInsulationTestDetail_(test);
   else if (test.test_type === 'ACEITE_DIELECTRICO') body = renderOilTestDetail_(test);
+  else if (test.test_type === 'SECADO') body = renderDryingTestDetail_(test);
   else body = '<pre style="white-space:pre-wrap; font-size:11px;">' + escapeHtml_(JSON.stringify({ raw_readings: test.raw_readings, calculated_results: test.calculated_results }, null, 2)) + '</pre>';
   return meta + body;
 }

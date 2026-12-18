@@ -23,7 +23,8 @@ var ADAM_TESTS_ = [
   { type: 'TTR', view: 'ttr-form', label: 'Relación de transformación', corto: 'TTR', ofertado: 'ttr_ofertado' },
   { type: 'RESISTENCIA_DEVANADOS', view: 'winding-form', label: 'Resistencia de devanados', corto: 'Devanados', ofertado: 'resistencia_devanados_ofertado' },
   { type: 'AISLAMIENTO', view: 'insulation-form', label: 'Resistencia de aislamiento', corto: 'Aislamiento', ofertado: 'aislamiento_ofertado' },
-  { type: 'ACEITE_DIELECTRICO', view: 'oil-form', label: 'Aceite dieléctrico', corto: 'Aceite', ofertado: null }
+  { type: 'ACEITE_DIELECTRICO', view: 'oil-form', label: 'Aceite dieléctrico', corto: 'Aceite', ofertado: null },
+  { type: 'SECADO', view: 'drying-form', label: 'Curva de secado', corto: 'Secado', ofertado: null }
 ];
 var ADAM_ICO_ = {
   pruebas: '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l2-5 4 10 2-5h6"/></svg>',
@@ -148,7 +149,7 @@ showView = function (name) {
     if (!propio) { state.editingDraftTestId = null; state.editingTestType = null; }
   }
   // Al entrar a un formulario de prueba desde otra pantalla no debe quedar a la vista el mensaje del guardado anterior.
-  if (adam.lastView !== name) ['ttrSubmitStatus', 'wrSubmitStatus', 'insulationSubmitStatus', 'oilSubmitStatus'].forEach(function (id) { var st = document.getElementById(id); if (st) st.hidden = true; });
+  if (adam.lastView !== name) ['ttrSubmitStatus', 'wrSubmitStatus', 'insulationSubmitStatus', 'oilSubmitStatus', 'dryingSubmitStatus'].forEach(function (id) { var st = document.getElementById(id); if (st) st.hidden = true; });
   adam.lastView = name;
   ADAM_VIEWS_.forEach(function (v) { var el = document.getElementById('view-' + v); if (el) el.hidden = (name !== v); });
   if (name === 'login') { adam.orders = []; adam.ordersState = 'idle'; adam.ordersLoadedAt = 0; adam.ofertasState = 'idle'; adam.ofertas = []; adam.of = null; adam.empresa = null; return; }
@@ -474,6 +475,11 @@ function adamRenderReportReview_() {
       adamCanCertify_() ? 'Revisar' : 'Editar', adamCanCertify_() ? "openTestDetail_('" + borr.id + "')" : "handleEditTestDraft_('" + borr.id + "')");
     else add(false, 'Lecturas ' + m.corto, deTipo.length ? 'La última fue rechazada. Hay que registrarla de nuevo.' : 'Sin registrar', 'Registrar', "showView('" + m.view + "')");
   });
+  // Curva de secado (opcional): no condiciona el informe; si está certificada entra resumida en el informe unificado
+  var secados = tests.filter(function (x) { return x.test_type === 'SECADO' && x.estado_certificacion !== 'Rechazada'; }).sort(function (a, b) { return String(b.created_at).localeCompare(String(a.created_at)); });
+  var secCert = secados.filter(function (x) { return x.estado_certificacion === 'Certificada'; })[0], secBorr = secados.filter(function (x) { return x.estado_certificacion === 'Borrador'; })[0];
+  if (secCert) add(true, 'Curva de secado', 'Incluida, resumida, en el informe unificado (' + ((secCert.calculated_results || {}).total || '—') + ' registros).');
+  else if (secBorr) add(true, 'Curva de secado', 'En captura (' + ((secBorr.calculated_results || {}).total || 0) + ' registros). Entra al informe cuando se certifique.');
   var placaOk = !!(parseDecimal_(t.hv_nominal_voltage) > 0 && parseDecimal_(t.lv_nominal_voltage) > 0 && t.vector_group);
   add(placaOk, 'Placa y conexión', placaOk ? adamEsc_(adamPlaca_(t)) + ' · ' + adamEsc_(t.vector_group) : 'Por confirmar: tensiones nominales y grupo de conexión (definen la relación esperada).', 'Completar', 'openEditTransformerModal_()');
   var responsables = tests.map(function (x) { return x.operador_nombre || x.tested_by; }).filter(function (v, i, a) { return v && a.indexOf(v) === i; });

@@ -314,3 +314,22 @@ a.btn { text-decoration: none; }
 .field.ais-fila span { font-size: 12.5px; font-weight: 700; color: var(--text-muted); }
 .field.ais-fila input, .field.ais-fila select { width: 100%; min-width: 0; }
 #insulationCombinationEntries { grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); }
+
+/* Curva de secado: filas de resistencia (valor + unidad) que caben en pantallas angostas */
+.dry-grid { padding: 4px 18px 8px; display: flex; flex-direction: column; gap: 10px; }
+.dry-title { font-weight: 700; font-size: 13px; color: var(--text-muted, #5b6b78); }
+.dry-row { display: flex; align-items: center; gap: 10px; }
+.dry-row .dry-k { flex: 0 0 92px; font-weight: 700; }
+.dry-row input { flex: 1 1 auto; min-width: 0; }
+.dry-row select { flex: 0 0 84px; }
+#view-drying-form .panel { margin-bottom: 16px; }
+.dry-check { display: flex; align-items: center; gap: 10px; font-weight: 600; cursor: pointer; }
+.dry-check input { width: 22px; height: 22px; flex: 0 0 auto; }
+.dry-full-box { border: 1px solid var(--border, #d7dee3); border-radius: 10px; padding: 10px 12px; margin-bottom: 4px; background: #fff; }
+.dry-full-head { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+.dry-full-head strong { flex: 1 1 auto; }
+.dry-full-head select { flex: 0 0 auto; width: 86px; }
+.dry-full-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 10px; }
+.dry-full-cell { display: flex; align-items: center; gap: 6px; font-size: 13px; }
+.dry-full-cell span { flex: 0 0 44px; color: var(--text-muted, #5b6b78); }
+.dry-full-cell input { flex: 1 1 auto; min-width: 0; width: 100%; }

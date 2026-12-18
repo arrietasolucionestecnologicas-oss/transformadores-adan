@@ -17,8 +17,8 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+Display:wght@700&family=Open+Sans:wght@400;600;700&display=swap">
-<link rel="stylesheet" href="styles.css?v=202612181340">
-<link rel="stylesheet" href="adam.css?v=202612181340">
+<link rel="stylesheet" href="styles.css?v=202612181503">
+<link rel="stylesheet" href="adam.css?v=202612181503">
 </head>
 <body>
 
@@ -979,6 +979,98 @@
       </div>
     </section>
 
+    <!-- ============ CURVA DE SECADO (registro diario) ============ -->
+    <section id="view-drying-form" hidden>
+      <div class="topbar">
+        <div>
+          <h1>Curva de secado</h1>
+          <p id="dryingFormSubtitle">Temperatura, humedad y aislamiento a 10 minutos, con fecha y hora</p>
+        </div>
+        <div class="tenant-chip" id="dryingTenantChip">&mdash;</div>
+      </div>
+
+      <div class="view">
+        <span class="back-link" onclick="showView('detail')">&larr; Volver al transformador</span>
+
+        <div class="context-strip">
+          <div><span class="k">Cada registro</span><span class="v">Fecha, hora, temperatura, humedad y aislamiento a 10 min</span></div>
+          <div><span class="k">Curva</span><span class="v">En horas desde el primer registro</span></div>
+          <div><span class="k">Seguimiento</span><span class="v">Vuelve cada d&iacute;a y agrega registros</span></div>
+        </div>
+
+        <div>
+          <div class="panel">
+            <div class="panel-head">
+              <h2>Nuevo registro</h2>
+              <span class="hint">Lo que no midas, d&eacute;jalo vac&iacute;o</span>
+            </div>
+            <div class="form-field-block">
+              <div class="field">
+                <label>Instrumento utilizado</label>
+                <input class="mono" id="dryingInstrument" placeholder="Marca, modelo o serie" list="instrumentCatalogList">
+              </div>
+              <div class="field" style="max-width:180px;">
+                <label>Fecha</label>
+                <input class="mono" id="dryingFecha" type="date">
+              </div>
+              <div class="field" style="max-width:130px;">
+                <label>Hora</label>
+                <input class="mono" id="dryingHora" type="time">
+              </div>
+              <div class="field" style="max-width:150px;">
+                <label>Temperatura (&deg;C)</label>
+                <input class="mono" id="dryingTemp" type="text" inputmode="decimal" autocomplete="off" placeholder="Pendiente">
+              </div>
+              <div class="field" style="max-width:150px;">
+                <label>Humedad relativa (%)</label>
+                <input class="mono" id="dryingHum" type="text" inputmode="decimal" autocomplete="off" placeholder="Pendiente">
+              </div>
+            </div>
+            <div class="dry-grid">
+              <label class="dry-check"><input type="checkbox" id="dryingCompleta" onchange="dryingToggleCompleta_(this.checked)"> Tomé la prueba completa de 10 min (11 lecturas)</label>
+            </div>
+            <div class="dry-grid" id="dryingSimple">
+              <div class="dry-title">Resistencia de aislamiento a 10 minutos</div>
+              <div class="dry-row"><span class="dry-k">AT-BT</span><input class="mono" id="dryingR0" type="text" inputmode="decimal" autocomplete="off" placeholder="Pendiente" aria-label="Resistencia AT-BT"><select id="dryingU0" aria-label="Unidad AT-BT" onchange="dryingUnidad_(0,this.value)"><option>M&Omega;</option><option>G&Omega;</option><option>T&Omega;</option></select></div>
+              <div class="dry-row"><span class="dry-k">AT-Tierra</span><input class="mono" id="dryingR1" type="text" inputmode="decimal" autocomplete="off" placeholder="Pendiente" aria-label="Resistencia AT-Tierra"><select id="dryingU1" aria-label="Unidad AT-Tierra" onchange="dryingUnidad_(1,this.value)"><option>M&Omega;</option><option>G&Omega;</option><option>T&Omega;</option></select></div>
+              <div class="dry-row"><span class="dry-k">BT-Tierra</span><input class="mono" id="dryingR2" type="text" inputmode="decimal" autocomplete="off" placeholder="Pendiente" aria-label="Resistencia BT-Tierra"><select id="dryingU2" aria-label="Unidad BT-Tierra" onchange="dryingUnidad_(2,this.value)"><option>M&Omega;</option><option>G&Omega;</option><option>T&Omega;</option></select></div>
+            </div>
+            <div class="dry-grid" id="dryingFull" hidden></div>
+            <div class="submit-row">
+              <button class="btn primary" type="button" onclick="dryingAgregar_()">Agregar registro</button>
+              <span class="status-line error" id="dryingMsg" hidden></span>
+            </div>
+          </div>
+
+          <div>
+            <div class="panel">
+              <div class="panel-head">
+                <h2>Curva de secado</h2>
+                <span class="hint" id="dryingCount">Sin registros</span>
+              </div>
+              <div style="padding:12px 16px;" id="dryingChart"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head"><h2>Registros del secado</h2><span class="hint">Se ordenan por fecha y hora</span></div>
+          <div style="padding:8px 16px 12px;" id="dryingList"></div>
+          <div class="form-field-block">
+            <div class="field">
+              <label>Observaciones (opcional)</label>
+              <input id="dryingObs" placeholder="Horno, vac&iacute;o, circunstancias del secado" oninput="dryingObs_(this.value)">
+            </div>
+          </div>
+          <p class="field-note" style="margin:0 14px 10px;">El secado queda como <strong>borrador</strong> y se puede seguir completando cada d&iacute;a. Al terminar, un Supervisor o Administrador lo certifica y la curva entra, resumida, al informe eléctrico unificado. El informe detallado se pide aparte desde el detalle del secado.</p>
+          <div class="submit-row">
+            <button class="btn primary" id="dryingSubmitBtn" type="button" onclick="dryingGuardar_()">Guardar secado como borrador</button>
+            <span class="status-line" id="dryingSubmitStatus" hidden></span>
+          </div>
+        </div>
+      </div>
+    </section>
+
     <!-- ============ RESISTENCIA DE AISLAMIENTO (MEGGER, DAR/IP) ============ -->
     <section id="view-insulation-form" hidden>
       <div class="topbar">
@@ -1190,9 +1282,10 @@
   </div>
 </div>
 
-<script src="config.js?v=202612181340"></script>
-<script src="app.js?v=202612181340"></script>
-<script src="adam.js?v=202612181340"></script>
-<script src="movil.js?v=202612181340"></script>
+<script src="config.js?v=202612181503"></script>
+<script src="app.js?v=202612181503"></script>
+<script src="adam.js?v=202612181503"></script>
+<script src="secado.js?v=202612181503"></script>
+<script src="movil.js?v=202612181503"></script>
 </body>
 </html>
