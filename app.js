@@ -1279,12 +1279,13 @@ function handleEditTransformerSubmit(e) {
     }
     if (tapPositionsCount) payload.numero_posiciones_tap = tapPositionsCount;
     if (posTapNominalInput) payload.posicion_tap_nominal = posTapNominalInput;
+    var nominalParaTomas = !isNaN(hv) && hv > 0 ? hv : (currentCfg.nominalVoltage || 0);
     payload.tap_config = {
-      nominalVoltage: currentCfg.nominalVoltage || 0,
+      nominalVoltage: nominalParaTomas,
       stepPercentage: currentCfg.stepPercentage || 2.5,
       numPositions: effectiveCount,
       neutralPosition: effectiveNominal || Math.ceil(effectiveCount / 2),
-      positions: buildDefaultTapPositions_(currentCfg.nominalVoltage || 0, effectiveCount, effectiveNominal)
+      positions: buildDefaultTapPositions_(nominalParaTomas, effectiveCount, effectiveNominal)
     };
   }
 
@@ -2751,8 +2752,24 @@ function usesCustomMatrix() {
   return !!(t && (t.is_special_design || t.vector_group === 'CUSTOM'));
 }
 
+/** Debe replicar tapConfigActual_ de Código.gs: las tomas se rehacen con la tensión primaria actual del equipo
+ *  (antes quedaban en 0 si esa tensión estaba vacía al crearlo, y la relación esperada nunca aparecía). */
+function tapConfigActual_(tapConfig, hv, posicionesPorDefecto) {
+  var cfg = tapConfig || {}, tension = Number(hv);
+  if (!(tension > 0)) return cfg;
+  var posiciones = cfg.positions || [];
+  var vigente = posiciones.length > 0 && Number(cfg.nominalVoltage) === tension && posiciones.every(function (p) { return p.voltage > 0; });
+  if (vigente) return cfg;
+  var n = posiciones.length || Number(cfg.numPositions) || Number(posicionesPorDefecto) || 5;
+  var neutral = Number(cfg.neutralPosition); if (!(neutral >= 1 && neutral <= n)) neutral = Math.ceil(n / 2);
+  var paso = Number(cfg.stepPercentage) || 2.5, nuevas = [];
+  for (var p = 1; p <= n; p++) nuevas.push({ position: p, voltage: Math.round(tension * (1 + (neutral - p) * paso / 100)) });
+  return { nominalVoltage: tension, stepPercentage: paso, numPositions: n, neutralPosition: neutral, positions: nuevas };
+}
+
 function getTapConfig() {
-  return (state.currentTransformer && state.currentTransformer.tap_config) ||
+  var t = state.currentTransformer;
+  return tapConfigActual_(t && t.tap_config, t && t.hv_nominal_voltage, t && t.numero_posiciones_tap) ||
     { nominalVoltage: 0, stepPercentage: 0, numPositions: 0, neutralPosition: 1, positions: [] };
 }
 
